@@ -2,13 +2,50 @@ import { NextRequest, NextResponse } from 'next/server';
 import { callGemini, parseJsonSafe } from '@/lib/gemini';
 import type { DailyTask, QuizQuestion, UnitItem } from '@/types/agent';
 
+export const maxDuration = 60;
+
+const RATE_WINDOW_MS = 10 * 60 * 1000; // 10분
+const RATE_LIMIT_MAX = 30; // IP당 10분 30회 제한
+const rateStore = new Map<string, { count: number; resetAt: number }>();
+
+function checkRateLimit(req: NextRequest): boolean {
+  const forwarded = req.headers.get('x-forwarded-for');
+  const ip = forwarded ? forwarded.split(',')[0].trim() : 'local';
+  const now = Date.now();
+  const record = rateStore.get(ip);
+
+  if (!record || now > record.resetAt) {
+    rateStore.set(ip, { count: 1, resetAt: now + RATE_WINDOW_MS });
+    return true;
+  }
+
+  if (record.count >= RATE_LIMIT_MAX) {
+    return false;
+  }
+
+  record.count += 1;
+  return true;
+}
+
 export async function POST(req: NextRequest) {
   try {
+    if (!checkRateLimit(req)) {
+      return NextResponse.json(
+        { error: '요청 횟수가 너무 많습니다. 잠시 후 다시 시도해 주세요. (10분당 30회 제한)' },
+        { status: 429 }
+      );
+    }
+
     const body = await req.json();
     const { action } = body;
 
     if (action === 'analyze_goal') {
       const { subject, examTrend, materialText, pdfBase64 } = body;
+      const pdfNotesField = pdfBase64
+        ? `,
+  "extractedNotes": "첨부 PDF의 페이지별 핵심 개념·정의·공식 요약 텍스트 (최대 4000자, 새로고침 후에도 튜터와 퀴즈 출제에 참조할 수 있도록 구체적으로 작성)"`
+        : '';
+
       const raw = await callGemini({
         systemInstruction:
           '너는 대학 전공심화 학습 설계 AI 에이전트다. 반드시 사용자가 제공한 학습자료(PDF 또는 텍스트)에 근거해 단원별 핵심 개념, 중요도, 난이도를 구조화하라. 자료에 없는 내용은 지어내지 마라.',
@@ -28,7 +65,7 @@ ${materialText ? materialText.slice(0, 15000) : '(첨부 PDF 참조)'}
       "difficulty": "상" | "중" | "하",
       "keyConcepts": ["핵심개념1", "핵심개념2", "핵심개념3"]
     }
-  ]
+  ]${pdfNotesField}
 }`,
         pdfBase64,
         expectJson: true,
@@ -36,6 +73,7 @@ ${materialText ? materialText.slice(0, 15000) : '(첨부 PDF 참조)'}
 
       const parsed = parseJsonSafe<{
         units: Array<Omit<UnitItem, 'mastery' | 'attempts' | 'correct'>>;
+        extractedNotes?: string;
       }>(raw);
 
       const units: UnitItem[] = (parsed.units || []).map((u, idx) => ({
@@ -49,7 +87,12 @@ ${materialText ? materialText.slice(0, 15000) : '(첨부 PDF 참조)'}
         correct: 0,
       }));
 
-      return NextResponse.json({ units });
+      const extractedNotes =
+        typeof parsed.extractedNotes === 'string'
+          ? parsed.extractedNotes.slice(0, 4000)
+          : '';
+
+      return NextResponse.json({ units, extractedNotes });
     }
 
     if (action === 'generate_plan') {
@@ -107,9 +150,9 @@ ${JSON.stringify(units, null, 2)}
 1. 사용자가 문제 풀이나 정답을 요구해도 최종 정답이나 완성된 풀이 코드를 절대 바로 출력하지 마라.
 2. 반드시 제공된 학습자료(PDF 또는 텍스트) 안에서 어떤 핵심 개념이 쓰였는지 찾고, 출처(페이지 번호 또는 섹션명)를 명시하라. 자료에 없으면 "업로드된 자료에서 직접 근거를 찾지 못함"이라고 명시하라.
 3. 다음 순서로 답변을 구성하라:
-   - ① 관련 핵심 개념 안내
-   - ② 이 문제에 개념이 어떻게 응용되었는지 방향 힌트
-   - ③ 사용자가 스스로 첫 단계를 계산하거나 설명해 볼 수 있는 짧은 유도 질문 1개`,
+  - ① 관련 핵심 개념 안내
+  - ② 이 문제에 개념이 어떻게 응용되었는지 방향 힌트
+  - ③ 사용자가 스스로 첫 단계를 계산하거나 설명해 볼 수 있는 짧은 유도 질문 1개`,
         prompt: `
 [과목] ${subject}
 [텍스트 자료]

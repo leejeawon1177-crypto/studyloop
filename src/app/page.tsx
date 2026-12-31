@@ -1,6 +1,17 @@
 'use client';
 
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import type { User } from '@supabase/supabase-js';
+import AuthModal from '@/components/AuthModal';
+import { supabase } from '@/lib/supabase';
+import {
+  createEmptyCourse,
+  createSampleCourse,
+  deleteCourse,
+  getDefaultDate,
+  loadCourses,
+  saveCourse,
+} from '@/lib/courseStore';
 import type {
   AgentState,
   DailyTask,
@@ -10,37 +21,21 @@ import type {
   UnitItem,
 } from '@/types/agent';
 
-const STORAGE_KEY = 'studyloop_agent_state_v1';
-
-const getDefaultDate = () => {
-  const d = new Date();
-  d.setDate(d.getDate() + 10);
-  return d.toISOString().split('T')[0];
-};
-
-const initialState: AgentState = {
-  subject: '',
-  examDate: '',
-  dailyHours: 2,
-  examTrend: '',
-  materialText: '',
-  materialFileName: '',
-  units: [],
-  plan: [],
-  streak: 0,
-  lastStudiedDate: '',
-  wrongNotes: [],
-  tutorHistory: [],
-  hintCount: 0,
-  webhookUrl: '',
-};
+type SaveStatus = 'idle' | 'saving' | 'saved' | 'error';
 
 export default function StudyLoopPage() {
-  const [state, setState] = useState<AgentState>(initialState);
+  const [courses, setCourses] = useState<AgentState[]>([]);
+  const [activeCourseId, setActiveCourseId] = useState<string>('');
   const [hydrated, setHydrated] = useState(false);
   const [step, setStep] = useState<1 | 2 | 3 | 4 | 5>(1);
 
-  // PDF base64는 localStorage 용량 초과 방지를 위해 메모리에만 보관
+  // Supabase 인증 및 저장 상태
+  const [user, setUser] = useState<User | null>(null);
+  const [authModalOpen, setAuthModalOpen] = useState(false);
+  const [saveStatus, setSaveStatus] = useState<SaveStatus>('idle');
+  const [dirtyVersion, setDirtyVersion] = useState(0);
+
+  // PDF base64는 용량 초과 방지를 위해 메모리에만 보관
   const [pdfBase64, setPdfBase64] = useState<string>('');
   const [loading, setLoading] = useState<string>('');
   const [errorMsg, setErrorMsg] = useState<string>('');
@@ -59,61 +54,273 @@ export default function StudyLoopPage() {
   const [replanSummary, setReplanSummary] = useState('');
   const [todayIso, setTodayIso] = useState('');
 
-  // 초기 로드. new Date()는 프리렌더를 막으므로 마운트 이후에만 읽는다.
-  useEffect(() => {
-    const today = new Date();
-    setTodayIso(today.toISOString().split('T')[0]);
+  const lastLoadedUserKeyRef = useRef<string>('__INIT__');
+  const lastEditedCourseIdRef = useRef<string>('');
+  const coursesRef = useRef<AgentState[]>(courses);
+  coursesRef.current = courses;
+
+  const activeCourse = useMemo<AgentState | null>(() => {
+    if (courses.length === 0) return null;
+    return courses.find((c) => c.id === activeCourseId) ?? courses[0];
+  }, [courses, activeCourseId]);
+
+  const updateActiveCourse = useCallback(
+    (updater: (prev: AgentState) => AgentState) => {
+      setCourses((prevCourses) => {
+        const targetId =
+          prevCourses.find((c) => c.id === activeCourseId)?.id ?? prevCourses[0]?.id;
+        if (!targetId) return prevCourses;
+        lastEditedCourseIdRef.current = targetId;
+        return prevCourses.map((c) => (c.id === targetId ? updater(c) : c));
+      });
+      setDirtyVersion((v) => v + 1);
+    },
+    [activeCourseId]
+  );
+
+  const syncCoursesForUser = useCallback(async (nextUser: User | null) => {
+    const userKey = nextUser ? nextUser.id : '__GUEST__';
+    if (lastLoadedUserKeyRef.current === userKey) return;
+    lastLoadedUserKeyRef.current = userKey;
+
+    setUser(nextUser);
+    setErrorMsg('');
+
     try {
-      const saved = localStorage.getItem(STORAGE_KEY);
-      if (saved) {
-        const parsed = JSON.parse(saved) as AgentState;
-        setState({
-          ...initialState,
-          ...parsed,
-          examDate: parsed.examDate || getDefaultDate(),
-        });
-        if (parsed.units?.length > 0) {
-          setSelectedUnitId(parsed.units[0].id);
+      let loaded = await loadCourses(nextUser ? nextUser.id : null);
+      if (loaded.length === 0) {
+        const sample = createSampleCourse();
+        loaded = [sample];
+        if (nextUser) {
+          await saveCourse(sample, nextUser.id);
+        } else {
+          await saveCourse(sample, null, loaded);
         }
-      } else {
-        setState((prev) => ({ ...prev, examDate: getDefaultDate() }));
       }
-    } catch {
-      setState((prev) => ({ ...prev, examDate: prev.examDate || getDefaultDate() }));
+
+      setCourses(loaded);
+      setActiveCourseId(loaded[0].id);
+      setSelectedUnitId(loaded[0].units[0]?.id || '');
+      setPdfBase64('');
+      setCurrentQuiz(null);
+      setSelectedOption(null);
+      setQuizSubmitted(false);
+      setProposedPlan(null);
+      setReplanSummary('');
+      setSaveStatus('saved');
+    } catch (e) {
+      const fallback = [createSampleCourse()];
+      setCourses(fallback);
+      setActiveCourseId(fallback[0].id);
+      setSelectedUnitId(fallback[0].units[0]?.id || '');
+      setErrorMsg(
+        e instanceof Error
+          ? `과목 불러오기 오류: ${e.message}`
+          : '과목 데이터를 불러오지 못했습니다.'
+      );
     } finally {
       setHydrated(true);
     }
   }, []);
 
-  // 상태 자동 저장
+  // 초기 세션 확인 및 Supabase Auth 구독
   useEffect(() => {
-    if (!hydrated) return;
-    try {
-      localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
-    } catch {
-      // 용량 초과 시 무시
+    setTodayIso(new Date().toISOString().split('T')[0]);
+
+    if (!supabase) {
+      void syncCoursesForUser(null);
+      return;
     }
-  }, [state, hydrated]);
+
+    let active = true;
+
+    supabase.auth
+      .getUser()
+      .then(({ data }) => {
+        if (active) {
+          void syncCoursesForUser(data.user ?? null);
+        }
+      })
+      .catch(() => {
+        if (active) {
+          void syncCoursesForUser(null);
+        }
+      });
+
+    const { data: authListener } = supabase.auth.onAuthStateChange((_event, session) => {
+      if (active) {
+        void syncCoursesForUser(session?.user ?? null);
+      }
+    });
+
+    return () => {
+      active = false;
+      authListener.subscription.unsubscribe();
+    };
+  }, [syncCoursesForUser]);
+
+  // 상태 변경 시 800ms 디바운스 자동 저장
+  useEffect(() => {
+    if (!hydrated || dirtyVersion === 0) return;
+
+    setSaveStatus('saving');
+    const timer = window.setTimeout(async () => {
+      const snapshot = coursesRef.current;
+      const target =
+        snapshot.find((c) => c.id === lastEditedCourseIdRef.current) ??
+        snapshot.find((c) => c.id === activeCourseId) ??
+        snapshot[0];
+      if (!target) return;
+
+      try {
+        await saveCourse(target, user?.id ?? null, snapshot);
+        setSaveStatus('saved');
+      } catch (e) {
+        setSaveStatus('error');
+        setErrorMsg(
+          e instanceof Error ? `자동 저장 실패: ${e.message}` : '자동 저장 중 오류가 발생했습니다.'
+        );
+      }
+    }, 800);
+
+    return () => window.clearTimeout(timer);
+  }, [dirtyVersion, hydrated, user, activeCourseId]);
 
   const daysLeft = useMemo(() => {
-    if (!state.examDate || !todayIso) return 7;
+    if (!activeCourse?.examDate || !todayIso) return 7;
     const [ty, tm, td] = todayIso.split('-').map(Number);
-    const [ey, em, ed] = state.examDate.split('-').map(Number);
+    const [ey, em, ed] = activeCourse.examDate.split('-').map(Number);
     if (![ty, tm, td, ey, em, ed].every((n) => Number.isFinite(n))) return 7;
     const diff = Math.ceil(
       (Date.UTC(ey, em - 1, ed) - Date.UTC(ty, tm - 1, td)) / (1000 * 60 * 60 * 24)
     );
     return Math.max(1, diff);
-  }, [state.examDate, todayIso]);
+  }, [activeCourse?.examDate, todayIso]);
 
   const avgMastery = useMemo(() => {
-    if (state.units.length === 0) return 0;
-    const sum = state.units.reduce((acc, u) => acc + u.mastery, 0);
-    return Math.round(sum / state.units.length);
-  }, [state.units]);
+    if (!activeCourse || activeCourse.units.length === 0) return 0;
+    const sum = activeCourse.units.reduce((acc, u) => acc + u.mastery, 0);
+    return Math.round(sum / activeCourse.units.length);
+  }, [activeCourse]);
 
-  const todayTasks = useMemo(() => state.plan.filter((t) => t.dayOffset === 0), [state.plan]);
-  const weakUnits = useMemo(() => state.units.filter((u) => u.mastery < 70), [state.units]);
+  const todayTasks = useMemo(
+    () => (activeCourse ? activeCourse.plan.filter((t) => t.dayOffset === 0) : []),
+    [activeCourse]
+  );
+
+  const weakUnits = useMemo(
+    () => (activeCourse ? activeCourse.units.filter((u) => u.mastery < 70) : []),
+    [activeCourse]
+  );
+
+  // 과목 전환
+  const handleSelectCourse = (nextId: string) => {
+    setActiveCourseId(nextId);
+    const found = courses.find((c) => c.id === nextId);
+    setSelectedUnitId(found?.units[0]?.id || '');
+    setPdfBase64('');
+    setCurrentQuiz(null);
+    setSelectedOption(null);
+    setQuizSubmitted(false);
+    setProposedPlan(null);
+    setReplanSummary('');
+    setErrorMsg('');
+    setStatusMsg('');
+  };
+
+  // + 새 과목 추가
+  const handleAddCourse = async () => {
+    const nextCourse = createEmptyCourse(`새 전공 과목 ${courses.length + 1}`);
+    const nextCourses = [nextCourse, ...courses];
+    setCourses(nextCourses);
+    setActiveCourseId(nextCourse.id);
+    setSelectedUnitId('');
+    setPdfBase64('');
+    setCurrentQuiz(null);
+    setProposedPlan(null);
+    setStep(1);
+    setSaveStatus('saving');
+
+    try {
+      await saveCourse(nextCourse, user?.id ?? null, nextCourses);
+      setSaveStatus('saved');
+      setStatusMsg('새 과목이 추가되었습니다. 과목명과 자료를 입력해 주세요.');
+    } catch (e) {
+      setSaveStatus('error');
+      setErrorMsg(e instanceof Error ? e.message : '과목 생성 저장 실패');
+    }
+  };
+
+  // 현재 과목 삭제
+  const handleDeleteCurrentCourse = async () => {
+    if (!activeCourse) return;
+    if (!window.confirm(`'${activeCourse.subject || '현재 과목'}'을(를) 삭제하시겠습니까?`)) {
+      return;
+    }
+
+    const remaining = courses.filter((c) => c.id !== activeCourse.id);
+    let nextCourses = remaining;
+    let createdFallback: AgentState | null = null;
+
+    if (nextCourses.length === 0) {
+      createdFallback = createEmptyCourse('새 전공 과목');
+      nextCourses = [createdFallback];
+    }
+
+    setCourses(nextCourses);
+    setActiveCourseId(nextCourses[0].id);
+    setSelectedUnitId(nextCourses[0].units[0]?.id || '');
+    setPdfBase64('');
+    setCurrentQuiz(null);
+    setProposedPlan(null);
+    setSaveStatus('saving');
+
+    try {
+      await deleteCourse(activeCourse.id, user?.id ?? null, nextCourses);
+      if (createdFallback && user) {
+        await saveCourse(createdFallback, user.id);
+      }
+      setSaveStatus('saved');
+      setStatusMsg('과목이 삭제되었습니다.');
+    } catch (e) {
+      setSaveStatus('error');
+      setErrorMsg(e instanceof Error ? e.message : '과목 삭제 중 오류가 발생했습니다.');
+    }
+  };
+
+  // 현재 과목 내용만 초기화
+  const handleResetCurrentCourse = () => {
+    if (!activeCourse) return;
+    if (!window.confirm('현재 선택된 과목의 단원·계획·오답노트를 초기화하시겠습니까?')) {
+      return;
+    }
+    updateActiveCourse((prev) => ({
+      ...prev,
+      examDate: getDefaultDate(10),
+      examTrend: '',
+      materialText: '',
+      materialFileName: '',
+      units: [],
+      plan: [],
+      streak: 0,
+      lastStudiedDate: '',
+      wrongNotes: [],
+      tutorHistory: [],
+      hintCount: 0,
+    }));
+    setPdfBase64('');
+    setCurrentQuiz(null);
+    setProposedPlan(null);
+    setStep(1);
+    setStatusMsg('현재 과목이 초기화되었습니다.');
+  };
+
+  // 로그아웃
+  const handleLogout = async () => {
+    if (!supabase) return;
+    await supabase.auth.signOut();
+    setStatusMsg('로그아웃되어 게스트 모드로 전환되었습니다.');
+  };
 
   const callApi = async <T,>(payload: Record<string, unknown>, label: string): Promise<T | null> => {
     setErrorMsg('');
@@ -155,52 +362,64 @@ export default function StudyLoopPage() {
       const result = String(reader.result || '');
       const base64 = result.includes(',') ? result.split(',')[1] : result;
       setPdfBase64(base64);
-      setState((prev) => ({ ...prev, materialFileName: file.name }));
+      updateActiveCourse((prev) => ({ ...prev, materialFileName: file.name }));
       setErrorMsg('');
-      setStatusMsg(`PDF 파일(${file.name})이 메모리에 로드되었습니다.`);
+      setStatusMsg(`PDF 파일(${file.name})이 메모리에 로드되었습니다. 아래 분석 버튼을 누르면 핵심 요약이 자동 저장됩니다.`);
     };
     reader.readAsDataURL(file);
   };
 
   // STEP 1: AI 자료 분석
   const handleAnalyzeGoal = async () => {
-    if (!state.subject.trim()) {
+    if (!activeCourse) return;
+    if (!activeCourse.subject.trim()) {
       setErrorMsg('과목명을 입력해 주세요.');
       return;
     }
-    if (!state.materialText.trim() && !pdfBase64) {
+    if (!activeCourse.materialText.trim() && !pdfBase64) {
       setErrorMsg('PDF 파일을 업로드하거나 강의자료 텍스트를 입력해 주세요.');
       return;
     }
 
-    const data = await callApi<{ units: UnitItem[] }>(
+    const data = await callApi<{ units: UnitItem[]; extractedNotes?: string }>(
       {
         action: 'analyze_goal',
-        subject: state.subject,
-        examTrend: state.examTrend,
-        materialText: state.materialText,
+        subject: activeCourse.subject,
+        examTrend: activeCourse.examTrend,
+        materialText: activeCourse.materialText,
         pdfBase64: pdfBase64 || undefined,
       },
       '강의자료 분석 및 단원 구조화 중...'
     );
 
     if (data?.units) {
-      setState((prev) => ({ ...prev, units: data.units }));
+      const autoNotes =
+        data.extractedNotes && !activeCourse.materialText.trim() ? data.extractedNotes : null;
+
+      updateActiveCourse((prev) => ({
+        ...prev,
+        units: data.units,
+        materialText: autoNotes ?? prev.materialText,
+      }));
       if (data.units[0]) setSelectedUnitId(data.units[0].id);
-      setStatusMsg('단원 추출이 완료되었습니다. 아래에서 중요도·구성을 검토한 뒤 확정하세요.');
+      setStatusMsg(
+        autoNotes
+          ? '단원 추출과 PDF 핵심 개념 요약 저장이 완료되었습니다. 새로고침 후에도 튜터·퀴즈에 계속 활용됩니다.'
+          : '단원 추출이 완료되었습니다. 아래에서 중요도·구성을 검토한 뒤 확정하세요.'
+      );
     }
   };
 
   // STEP 1 사용자 검토: 단원 중요도 수정 / 삭제
   const updateUnitImportance = (id: string, importance: Level3) => {
-    setState((prev) => ({
+    updateActiveCourse((prev) => ({
       ...prev,
       units: prev.units.map((u) => (u.id === id ? { ...u, importance } : u)),
     }));
   };
 
   const removeUnit = (id: string) => {
-    setState((prev) => ({
+    updateActiveCourse((prev) => ({
       ...prev,
       units: prev.units.filter((u) => u.id !== id),
     }));
@@ -208,7 +427,8 @@ export default function StudyLoopPage() {
 
   // STEP 2: 실행계획 수립
   const handleGeneratePlan = async () => {
-    if (state.units.length === 0) {
+    if (!activeCourse) return;
+    if (activeCourse.units.length === 0) {
       setErrorMsg('먼저 1단계에서 단원을 추출·확정해 주세요.');
       return;
     }
@@ -216,23 +436,23 @@ export default function StudyLoopPage() {
     const data = await callApi<{ plan: DailyTask[] }>(
       {
         action: 'generate_plan',
-        subject: state.subject,
+        subject: activeCourse.subject,
         daysLeft,
-        dailyHours: state.dailyHours,
-        examTrend: state.examTrend,
-        units: state.units,
+        dailyHours: activeCourse.dailyHours,
+        examTrend: activeCourse.examTrend,
+        units: activeCourse.units,
       },
       '맞춤형 시험 로드맵 수립 중...'
     );
 
     if (data?.plan) {
-      setState((prev) => ({ ...prev, plan: data.plan }));
+      updateActiveCourse((prev) => ({ ...prev, plan: data.plan }));
       setStatusMsg('시험 로드맵이 생성되었습니다. 개인 일정에 맞게 강도를 조정한 뒤 승인하세요.');
     }
   };
 
   const updateTaskIntensity = (id: string, intensity: Intensity) => {
-    setState((prev) => ({
+    updateActiveCourse((prev) => ({
       ...prev,
       plan: prev.plan.map((t) => (t.id === id ? { ...t, intensity } : t)),
     }));
@@ -240,8 +460,8 @@ export default function StudyLoopPage() {
 
   // STEP 3-1: 일일 미션 체크 + Streak 갱신
   const toggleTaskComplete = (id: string) => {
-    const todayStr = new Date().toISOString().split('T')[0];
-    setState((prev) => {
+    const todayStr = todayIso || new Date().toISOString().split('T')[0];
+    updateActiveCourse((prev) => {
       const updatedPlan = prev.plan.map((t) =>
         t.id === id ? { ...t, completed: !t.completed } : t
       );
@@ -268,30 +488,29 @@ export default function StudyLoopPage() {
 
   // STEP 3-1: 리마인드 발송 (웹 알림 + Discord Webhook)
   const handleSendReminder = async () => {
+    if (!activeCourse) return;
     const remaining = todayTasks.filter((t) => !t.completed);
     const remainingCount = remaining.length;
     const estMin = remaining.reduce((sum, t) => sum + (t.estimatedMinutes || 30), 0);
 
-    // 1) 브라우저 알림
     if (typeof window !== 'undefined' && 'Notification' in window) {
       const perm = await Notification.requestPermission();
       if (perm === 'granted') {
         new Notification('StudyLoop 학습 리마인드', {
-          body: `${state.subject || '전공'} 오늘 남은 미션 ${remainingCount}건 (약 ${estMin}분) · 현재 ${state.streak}일 연속 학습 중`,
+          body: `${activeCourse.subject || '전공'} 오늘 남은 미션 ${remainingCount}건 (약 ${estMin}분) · 현재 ${activeCourse.streak}일 연속 학습 중`,
         });
       }
     }
 
-    // 2) Discord Webhook이 입력된 경우 서버 경유 전송
-    if (state.webhookUrl.trim()) {
+    if (activeCourse.webhookUrl.trim()) {
       const res = await callApi<{ ok: boolean }>(
         {
           action: 'send_reminder',
-          webhookUrl: state.webhookUrl.trim(),
-          subject: state.subject,
+          webhookUrl: activeCourse.webhookUrl.trim(),
+          subject: activeCourse.subject,
           remainingCount,
           estimatedMinutes: estMin,
-          streak: state.streak,
+          streak: activeCourse.streak,
         },
         'Discord 리마인드 발송 중...'
       );
@@ -305,15 +524,16 @@ export default function StudyLoopPage() {
 
   // STEP 3-2: 정답 차단 스캐폴딩 튜터
   const handleAskTutor = async () => {
-    if (!tutorInput.trim()) return;
+    if (!activeCourse || !tutorInput.trim()) return;
     const q = tutorInput.trim();
     const userMsg = {
       role: 'user' as const,
       content: q,
       timestamp: new Date().toLocaleTimeString(),
     };
+    const nextHistory = [...activeCourse.tutorHistory, userMsg];
 
-    setState((prev) => ({
+    updateActiveCourse((prev) => ({
       ...prev,
       tutorHistory: [...prev.tutorHistory, userMsg],
       hintCount: prev.hintCount + 1,
@@ -323,17 +543,17 @@ export default function StudyLoopPage() {
     const data = await callApi<{ coreConcept: string; sourceRef: string; reply: string }>(
       {
         action: 'scaffold_tutor',
-        subject: state.subject,
+        subject: activeCourse.subject,
         question: q,
-        materialText: state.materialText,
+        materialText: activeCourse.materialText,
         pdfBase64: pdfBase64 || undefined,
-        history: [...state.tutorHistory, userMsg],
+        history: nextHistory,
       },
       '자료 근거 검색 및 스캐폴딩 힌트 생성 중...'
     );
 
     if (data?.reply) {
-      setState((prev) => ({
+      updateActiveCourse((prev) => ({
         ...prev,
         tutorHistory: [
           ...prev.tutorHistory,
@@ -351,11 +571,14 @@ export default function StudyLoopPage() {
 
   // STEP 3-3: 적응형 퀴즈 생성
   const handleGenerateQuiz = async (targetLevel: 1 | 2 | 3 = quizLevel) => {
-    const unit = state.units.find((u) => u.id === selectedUnitId) || state.units[0];
+    if (!activeCourse) return;
+    const unit =
+      activeCourse.units.find((u) => u.id === selectedUnitId) || activeCourse.units[0];
     if (!unit) {
       setErrorMsg('퀴즈를 생성할 단원이 없습니다. 1단계에서 단원을 먼저 확정해 주세요.');
       return;
     }
+    setSelectedUnitId(unit.id);
     setQuizLevel(targetLevel);
     setSelectedOption(null);
     setQuizSubmitted(false);
@@ -363,11 +586,11 @@ export default function StudyLoopPage() {
     const data = await callApi<{ quiz: QuizQuestion }>(
       {
         action: 'generate_quiz',
-        subject: state.subject,
+        subject: activeCourse.subject,
         unit,
         level: targetLevel,
-        examTrend: state.examTrend,
-        materialText: state.materialText,
+        examTrend: activeCourse.examTrend,
+        materialText: activeCourse.materialText,
         pdfBase64: pdfBase64 || undefined,
       },
       `Lv.${targetLevel} 적응형 퀴즈 출제 중...`
@@ -384,12 +607,11 @@ export default function StudyLoopPage() {
     setQuizSubmitted(true);
     const isCorrect = selectedOption === currentQuiz.answerIndex;
 
-    setState((prev) => {
+    updateActiveCourse((prev) => {
       const updatedUnits = prev.units.map((u) => {
         if (u.id !== selectedUnitId && u.title !== currentQuiz.unitTitle) return u;
         const nextAttempts = u.attempts + 1;
         const nextCorrect = u.correct + (isCorrect ? 1 : 0);
-        // 난이도 가중치를 반영한 숙달도 계산
         const ratio = Math.round((nextCorrect / nextAttempts) * 100);
         const bonus = isCorrect ? currentQuiz.level * 5 : -5;
         const nextMastery = Math.max(0, Math.min(100, Math.round(ratio * 0.8 + bonus)));
@@ -425,16 +647,17 @@ export default function StudyLoopPage() {
 
   // STEP 5: 동적 재계획 제안 생성
   const handleReplan = async () => {
-    const incompleteTasks = state.plan.filter((t) => !t.completed);
+    if (!activeCourse) return;
+    const incompleteTasks = activeCourse.plan.filter((t) => !t.completed);
     const data = await callApi<{ summary: string; plan: DailyTask[] }>(
       {
         action: 'replan',
-        subject: state.subject,
+        subject: activeCourse.subject,
         daysLeft,
-        dailyHours: state.dailyHours,
-        units: state.units,
+        dailyHours: activeCourse.dailyHours,
+        units: activeCourse.units,
         incompleteTasks,
-        wrongNotes: state.wrongNotes,
+        wrongNotes: activeCourse.wrongNotes,
       },
       '취약 단원 및 미이행 분량 기반 일정 재조정 중...'
     );
@@ -448,54 +671,135 @@ export default function StudyLoopPage() {
   // STEP 5 사용자 승인 → STEP 2~3으로 순환 반영
   const handleApproveReplan = () => {
     if (!proposedPlan) return;
-    setState((prev) => ({ ...prev, plan: proposedPlan }));
+    updateActiveCourse((prev) => ({ ...prev, plan: proposedPlan }));
     setProposedPlan(null);
     setStatusMsg('재조정된 로드맵이 승인되어 실행 단계에 반영되었습니다.');
     setStep(3);
   };
 
-  const handleResetAll = () => {
-    if (!window.confirm('모든 학습 기록과 계획을 초기화하시겠습니까?')) return;
-    localStorage.removeItem(STORAGE_KEY);
-    setState({ ...initialState, examDate: getDefaultDate() });
-    setPdfBase64('');
-    setCurrentQuiz(null);
-    setProposedPlan(null);
-    setStep(1);
-  };
+  if (!hydrated || !activeCourse) {
+    return (
+      <div className="flex min-h-screen items-center justify-center bg-slate-50 text-sm text-slate-500">
+        StudyLoop 학습 데이터를 불러오는 중...
+      </div>
+    );
+  }
 
-  if (!hydrated) return null;
+  const saveBadgeText =
+    saveStatus === 'saving'
+      ? '저장 중...'
+      : saveStatus === 'error'
+        ? '저장 오류'
+        : user
+          ? '클라우드 저장됨'
+          : '게스트 로컬 저장';
+
+  const saveBadgeClass =
+    saveStatus === 'saving'
+      ? 'bg-amber-50 text-amber-700 border-amber-200'
+      : saveStatus === 'error'
+        ? 'bg-rose-50 text-rose-700 border-rose-200'
+        : user
+          ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
+          : 'bg-slate-100 text-slate-600 border-slate-200';
 
   return (
     <div className="min-h-screen bg-slate-50 text-slate-900">
+      <AuthModal
+        open={authModalOpen}
+        onClose={() => setAuthModalOpen(false)}
+        onSuccess={() => setStatusMsg('계정이 동기화되었습니다.')}
+      />
+
       {/* 상단 대시보드 헤더 */}
       <header className="sticky top-0 z-10 border-b border-slate-200 bg-white/95 backdrop-blur">
-        <div className="mx-auto flex max-w-5xl flex-wrap items-center justify-between gap-3 px-4 py-3">
-          <div>
-            <h1 className="text-lg font-bold tracking-tight text-slate-900">
-              StudyLoop <span className="text-xs font-medium text-indigo-600">Agentic AI Tutor</span>
-            </h1>
-            <p className="text-xs text-slate-500">
-              정답 차단 스캐폴딩 · 성과 연동 동적 시험 관리 에이전트
-            </p>
+        <div className="mx-auto max-w-5xl space-y-2.5 px-4 py-3">
+          {/* 1줄: 브랜드 + 인증/동기화 컨트롤 */}
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h1 className="text-lg font-bold tracking-tight text-slate-900">
+                StudyLoop{' '}
+                <span className="text-xs font-medium text-indigo-600">Agentic AI Tutor</span>
+              </h1>
+              <p className="text-xs text-slate-500">
+                정답 차단 스캐폴딩 · 성과 연동 동적 시험 관리 에이전트
+              </p>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2 text-xs">
+              <span className={`rounded-full border px-2.5 py-1 font-medium ${saveBadgeClass}`}>
+                {saveBadgeText}
+              </span>
+
+              {user ? (
+                <div className="flex items-center gap-1.5">
+                  <span className="max-w-[160px] truncate rounded-full bg-indigo-50 px-2.5 py-1 font-medium text-indigo-700">
+                    {user.email}
+                  </span>
+                  <button
+                    onClick={handleLogout}
+                    className="rounded-md border border-slate-200 px-2.5 py-1 font-semibold text-slate-600 hover:bg-slate-100"
+                  >
+                    로그아웃
+                  </button>
+                </div>
+              ) : (
+                <button
+                  onClick={() => setAuthModalOpen(true)}
+                  className="rounded-md bg-indigo-600 px-3 py-1 font-semibold text-white hover:bg-indigo-700"
+                >
+                  로그인 / 클라우드 동기화
+                </button>
+              )}
+            </div>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2 text-xs font-semibold">
-            <span className="rounded-full bg-slate-100 px-3 py-1 text-slate-700">
-              D-{daysLeft}
-            </span>
-            <span className="rounded-full bg-amber-100 px-3 py-1 text-amber-800">
-              🔥 연속 학습 {state.streak}일
-            </span>
-            <span className="rounded-full bg-indigo-100 px-3 py-1 text-indigo-800">
-              평균 숙달도 {avgMastery}%
-            </span>
-            <button
-              onClick={handleResetAll}
-              className="rounded-md border border-slate-200 px-2.5 py-1 text-slate-500 hover:bg-slate-100"
-            >
-              초기화
-            </button>
+          {/* 2줄: 다중 과목 스위처 + 핵심 지표 */}
+          <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 pt-2">
+            <div className="flex flex-wrap items-center gap-1.5 text-xs">
+              <select
+                value={activeCourse.id}
+                onChange={(e) => handleSelectCourse(e.target.value)}
+                aria-label="과목 선택"
+                className="max-w-[220px] rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-semibold text-slate-800"
+              >
+                {courses.map((c) => (
+                  <option key={c.id} value={c.id}>
+                    {c.subject.trim() || '제목 없는 과목'}
+                  </option>
+                ))}
+              </select>
+              <button
+                onClick={handleAddCourse}
+                className="rounded-lg border border-indigo-200 bg-indigo-50 px-2.5 py-1.5 font-semibold text-indigo-700 hover:bg-indigo-100"
+              >
+                + 새 과목
+              </button>
+              <button
+                onClick={handleDeleteCurrentCourse}
+                className="rounded-lg border border-slate-200 px-2 py-1.5 text-slate-500 hover:border-rose-200 hover:bg-rose-50 hover:text-rose-600"
+              >
+                삭제
+              </button>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-1.5 text-xs font-semibold">
+              <span className="rounded-full bg-slate-100 px-2.5 py-1 text-slate-700">
+                D-{daysLeft}
+              </span>
+              <span className="rounded-full bg-amber-100 px-2.5 py-1 text-amber-800">
+                🔥 연속 {activeCourse.streak}일
+              </span>
+              <span className="rounded-full bg-indigo-100 px-2.5 py-1 text-indigo-800">
+                숙달도 {avgMastery}%
+              </span>
+              <button
+                onClick={handleResetCurrentCourse}
+                className="rounded-md border border-slate-200 px-2 py-1 text-slate-500 hover:bg-slate-100"
+              >
+                과목 초기화
+              </button>
+            </div>
           </div>
         </div>
 
@@ -547,7 +851,7 @@ export default function StudyLoopPage() {
             <div>
               <h2 className="text-base font-bold">STEP 1. 목표 설정 및 전공 자료 분석</h2>
               <p className="text-xs text-slate-500">
-                업로드한 자료는 비공개 세션 내에서만 근거 검색에 활용되며, AI가 추출한 단원은 사용자가 직접 검토·확정합니다.
+                업로드한 자료는 본인 계정 내에서만 근거 검색에 활용되며, AI가 추출한 단원은 사용자가 직접 검토·확정합니다.
               </p>
             </div>
 
@@ -555,30 +859,40 @@ export default function StudyLoopPage() {
               <div>
                 <label className="mb-1 block text-xs font-semibold text-slate-700">과목명</label>
                 <input
-                  value={state.subject}
-                  onChange={(e) => setState({ ...state, subject: e.target.value })}
+                  value={activeCourse.subject}
+                  onChange={(e) =>
+                    updateActiveCourse((prev) => ({ ...prev, subject: e.target.value }))
+                  }
                   placeholder="예: 재료열역학 2"
                   className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
                 />
               </div>
               <div>
-                <label className="mb-1 block text-xs font-semibold text-slate-700">시험 일자 (D-Day)</label>
+                <label className="mb-1 block text-xs font-semibold text-slate-700">
+                  시험 일자 (D-Day)
+                </label>
                 <input
                   type="date"
-                  value={state.examDate}
-                  onChange={(e) => setState({ ...state, examDate: e.target.value })}
+                  value={activeCourse.examDate}
+                  onChange={(e) =>
+                    updateActiveCourse((prev) => ({ ...prev, examDate: e.target.value }))
+                  }
                   className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
                 />
               </div>
               <div>
-                <label className="mb-1 block text-xs font-semibold text-slate-700">일일 가용 시간 (시간)</label>
+                <label className="mb-1 block text-xs font-semibold text-slate-700">
+                  일일 가용 시간 (시간)
+                </label>
                 <input
                   type="number"
                   min={0.5}
                   max={12}
                   step={0.5}
-                  value={state.dailyHours}
-                  onChange={(e) => setState({ ...state, dailyHours: Number(e.target.value) })}
+                  value={activeCourse.dailyHours}
+                  onChange={(e) =>
+                    updateActiveCourse((prev) => ({ ...prev, dailyHours: Number(e.target.value) }))
+                  }
                   className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
                 />
               </div>
@@ -589,8 +903,10 @@ export default function StudyLoopPage() {
                 교수 출제 경향 및 시험 범위 메모
               </label>
               <input
-                value={state.examTrend}
-                onChange={(e) => setState({ ...state, examTrend: e.target.value })}
+                value={activeCourse.examTrend}
+                onChange={(e) =>
+                  updateActiveCourse((prev) => ({ ...prev, examTrend: e.target.value }))
+                }
                 placeholder="예: 유도 증명 40%, 상평형도 해석 및 계산 60%, 강의노트 예제 변형 다수"
                 className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
               />
@@ -607,9 +923,14 @@ export default function StudyLoopPage() {
                   onChange={handleFileUpload}
                   className="block w-full text-xs text-slate-600"
                 />
-                {state.materialFileName && (
+                {activeCourse.materialFileName && (
                   <p className="mt-2 text-xs text-indigo-700">
-                    로드된 파일: {state.materialFileName} {pdfBase64 ? '(활성)' : '(새로고침됨 - 재업로드 필요)'}
+                    로드된 파일: {activeCourse.materialFileName}{' '}
+                    {pdfBase64
+                      ? '(원본 활성)'
+                      : activeCourse.materialText.trim()
+                        ? '(핵심요약 텍스트 저장됨)'
+                        : '(새로고침됨 - 재업로드 필요)'}
                   </p>
                 )}
               </div>
@@ -620,8 +941,10 @@ export default function StudyLoopPage() {
                 </label>
                 <textarea
                   rows={4}
-                  value={state.materialText}
-                  onChange={(e) => setState({ ...state, materialText: e.target.value })}
+                  value={activeCourse.materialText}
+                  onChange={(e) =>
+                    updateActiveCourse((prev) => ({ ...prev, materialText: e.target.value }))
+                  }
                   placeholder="PDF 대신 텍스트 요약본, 목차, 핵심 개념 정리본을 붙여넣어도 됩니다."
                   className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
                 />
@@ -637,7 +960,7 @@ export default function StudyLoopPage() {
             </button>
 
             {/* 사용자 검토 단계 */}
-            {state.units.length > 0 && (
+            {activeCourse.units.length > 0 && (
               <div className="mt-4 space-y-3 border-t border-slate-200 pt-4">
                 <div className="flex items-center justify-between">
                   <h3 className="text-sm font-bold text-slate-800">
@@ -652,7 +975,7 @@ export default function StudyLoopPage() {
                 </div>
 
                 <div className="grid gap-3 md:grid-cols-2">
-                  {state.units.map((u) => (
+                  {activeCourse.units.map((u) => (
                     <div key={u.id} className="rounded-lg border border-slate-200 p-3">
                       <div className="flex items-start justify-between gap-2">
                         <p className="text-sm font-bold">{u.title}</p>
@@ -713,7 +1036,7 @@ export default function StudyLoopPage() {
               </button>
             </div>
 
-            {state.plan.length > 0 && (
+            {activeCourse.plan.length > 0 && (
               <div className="space-y-2">
                 <div className="flex items-center justify-between">
                   <span className="text-xs font-semibold text-slate-600">
@@ -727,7 +1050,7 @@ export default function StudyLoopPage() {
                   </button>
                 </div>
 
-                {state.plan.map((task) => (
+                {activeCourse.plan.map((task) => (
                   <div
                     key={task.id}
                     className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 p-3 text-sm"
@@ -811,8 +1134,10 @@ export default function StudyLoopPage() {
 
               <div className="mt-3 flex flex-wrap items-center gap-2 border-t border-slate-100 pt-3">
                 <input
-                  value={state.webhookUrl}
-                  onChange={(e) => setState({ ...state, webhookUrl: e.target.value })}
+                  value={activeCourse.webhookUrl}
+                  onChange={(e) =>
+                    updateActiveCourse((prev) => ({ ...prev, webhookUrl: e.target.value }))
+                  }
                   placeholder="(선택) Discord Webhook URL 입력 시 메신저로 리마인드 발송"
                   className="flex-1 rounded-lg border border-slate-300 px-3 py-1.5 text-xs"
                 />
@@ -829,12 +1154,12 @@ export default function StudyLoopPage() {
                 </p>
 
                 <div className="mb-3 h-72 space-y-2 overflow-y-auto rounded-lg bg-slate-50 p-3">
-                  {state.tutorHistory.length === 0 && (
+                  {activeCourse.tutorHistory.length === 0 && (
                     <p className="text-xs text-slate-400">
                       막히는 전공 문제나 개념을 질문해 보세요. (예: &quot;엔트로피 변화량 계산할 때 가역 경로를 어떻게 잡아야 해?&quot;)
                     </p>
                   )}
-                  {state.tutorHistory.map((m, i) => (
+                  {activeCourse.tutorHistory.map((m, i) => (
                     <div
                       key={i}
                       className={`rounded-lg p-2.5 text-xs ${
@@ -891,7 +1216,7 @@ export default function StudyLoopPage() {
                     onChange={(e) => setSelectedUnitId(e.target.value)}
                     className="flex-1 rounded-lg border border-slate-300 px-2 py-1.5 text-xs"
                   >
-                    {state.units.map((u) => (
+                    {activeCourse.units.map((u) => (
                       <option key={u.id} value={u.id}>
                         {u.title} (숙달도 {u.mastery}%)
                       </option>
@@ -918,7 +1243,9 @@ export default function StudyLoopPage() {
                 {currentQuiz && (
                   <div className="space-y-3 rounded-lg border border-slate-200 bg-slate-50 p-3">
                     <div className="flex items-center justify-between text-[11px] font-semibold text-indigo-700">
-                      <span>Lv.{currentQuiz.level} · {currentQuiz.concept}</span>
+                      <span>
+                        Lv.{currentQuiz.level} · {currentQuiz.concept}
+                      </span>
                       <span>근거: {currentQuiz.sourceRef}</span>
                     </div>
                     <p className="text-sm font-semibold text-slate-900">{currentQuiz.question}</p>
@@ -1011,9 +1338,11 @@ export default function StudyLoopPage() {
               <div className="rounded-lg bg-slate-50 p-3">
                 <p className="text-xs text-slate-500">미션 이행률</p>
                 <p className="text-lg font-bold">
-                  {state.plan.length > 0
+                  {activeCourse.plan.length > 0
                     ? Math.round(
-                        (state.plan.filter((t) => t.completed).length / state.plan.length) * 100
+                        (activeCourse.plan.filter((t) => t.completed).length /
+                          activeCourse.plan.length) *
+                          100
                       )
                     : 0}
                   %
@@ -1021,7 +1350,7 @@ export default function StudyLoopPage() {
               </div>
               <div className="rounded-lg bg-slate-50 p-3">
                 <p className="text-xs text-slate-500">힌트 요청 횟수</p>
-                <p className="text-lg font-bold">{state.hintCount}회</p>
+                <p className="text-lg font-bold">{activeCourse.hintCount}회</p>
               </div>
               <div className="rounded-lg bg-slate-50 p-3">
                 <p className="text-xs text-slate-500">취약 단원 수 (70% 미만)</p>
@@ -1031,7 +1360,7 @@ export default function StudyLoopPage() {
 
             <div className="space-y-2">
               <h3 className="text-sm font-bold">단원별 숙달도(Mastery) 게이지</h3>
-              {state.units.map((u) => (
+              {activeCourse.units.map((u) => (
                 <div key={u.id} className="rounded-lg border border-slate-200 p-3">
                   <div className="mb-1 flex items-center justify-between text-xs font-semibold">
                     <span>
@@ -1060,10 +1389,10 @@ export default function StudyLoopPage() {
 
             <div className="space-y-2">
               <h3 className="text-sm font-bold">취약 개념 오답노트 (사용자 검토 및 삭제 가능)</h3>
-              {state.wrongNotes.length === 0 ? (
+              {activeCourse.wrongNotes.length === 0 ? (
                 <p className="text-xs text-slate-400">등록된 오답이 없습니다.</p>
               ) : (
-                state.wrongNotes.map((w) => (
+                activeCourse.wrongNotes.map((w) => (
                   <div
                     key={w.id}
                     className="flex items-start justify-between gap-2 rounded-lg border border-rose-100 bg-rose-50/40 p-3 text-xs"
@@ -1077,7 +1406,7 @@ export default function StudyLoopPage() {
                     </div>
                     <button
                       onClick={() =>
-                        setState((prev) => ({
+                        updateActiveCourse((prev) => ({
                           ...prev,
                           wrongNotes: prev.wrongNotes.filter((item) => item.id !== w.id),
                         }))
@@ -1099,7 +1428,8 @@ export default function StudyLoopPage() {
             <div>
               <h2 className="text-base font-bold">STEP 5. 피드백 반영 및 잔여 일정 동적 재조정</h2>
               <p className="text-xs text-slate-500">
-                미완료 미션({state.plan.filter((t) => !t.completed).length}건)과 숙달도 70% 미만 단원({weakUnits.length}개)을 반영해 잔여 일정을 재설계합니다.
+                미완료 미션({activeCourse.plan.filter((t) => !t.completed).length}건)과 숙달도 70%
+                미만 단원({weakUnits.length}개)을 반영해 잔여 일정을 재설계합니다.
               </p>
             </div>
 

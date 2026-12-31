@@ -53,6 +53,7 @@ export interface QuizQuestion {
 }
 
 export interface AgentState {
+  id: string;
   subject: string;
   examDate: string;
   dailyHours: number;
