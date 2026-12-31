@@ -1,68 +1,1147 @@
-import Image from "next/image";
+'use client';
 
-export default function Home() {
+import React, { useEffect, useMemo, useState } from 'react';
+import type {
+  AgentState,
+  DailyTask,
+  Intensity,
+  Level3,
+  QuizQuestion,
+  UnitItem,
+} from '@/types/agent';
+
+const STORAGE_KEY = 'studyloop_agent_state_v1';
+
+const getDefaultDate = () => {
+  const d = new Date();
+  d.setDate(d.getDate() + 10);
+  return d.toISOString().split('T')[0];
+};
+
+const initialState: AgentState = {
+  subject: '',
+  examDate: '',
+  dailyHours: 2,
+  examTrend: '',
+  materialText: '',
+  materialFileName: '',
+  units: [],
+  plan: [],
+  streak: 0,
+  lastStudiedDate: '',
+  wrongNotes: [],
+  tutorHistory: [],
+  hintCount: 0,
+  webhookUrl: '',
+};
+
+export default function StudyLoopPage() {
+  const [state, setState] = useState<AgentState>(initialState);
+  const [hydrated, setHydrated] = useState(false);
+  const [step, setStep] = useState<1 | 2 | 3 | 4 | 5>(1);
+
+  // PDF base64는 localStorage 용량 초과 방지를 위해 메모리에만 보관
+  const [pdfBase64, setPdfBase64] = useState<string>('');
+  const [loading, setLoading] = useState<string>('');
+  const [errorMsg, setErrorMsg] = useState<string>('');
+  const [statusMsg, setStatusMsg] = useState<string>('');
+
+  // Step 3 튜터 / 퀴즈용 로컬 상태
+  const [tutorInput, setTutorInput] = useState('');
+  const [selectedUnitId, setSelectedUnitId] = useState('');
+  const [quizLevel, setQuizLevel] = useState<1 | 2 | 3>(1);
+  const [currentQuiz, setCurrentQuiz] = useState<QuizQuestion | null>(null);
+  const [selectedOption, setSelectedOption] = useState<number | null>(null);
+  const [quizSubmitted, setQuizSubmitted] = useState(false);
+
+  // Step 5 재계획 제안 미리보기 (사용자 승인 전 단계)
+  const [proposedPlan, setProposedPlan] = useState<DailyTask[] | null>(null);
+  const [replanSummary, setReplanSummary] = useState('');
+  const [todayIso, setTodayIso] = useState('');
+
+  // 초기 로드. new Date()는 프리렌더를 막으므로 마운트 이후에만 읽는다.
+  useEffect(() => {
+    const today = new Date();
+    setTodayIso(today.toISOString().split('T')[0]);
+    try {
+      const saved = localStorage.getItem(STORAGE_KEY);
+      if (saved) {
+        const parsed = JSON.parse(saved) as AgentState;
+        setState({
+          ...initialState,
+          ...parsed,
+          examDate: parsed.examDate || getDefaultDate(),
+        });
+        if (parsed.units?.length > 0) {
+          setSelectedUnitId(parsed.units[0].id);
+        }
+      } else {
+        setState((prev) => ({ ...prev, examDate: getDefaultDate() }));
+      }
+    } catch {
+      setState((prev) => ({ ...prev, examDate: prev.examDate || getDefaultDate() }));
+    } finally {
+      setHydrated(true);
+    }
+  }, []);
+
+  // 상태 자동 저장
+  useEffect(() => {
+    if (!hydrated) return;
+    try {
+      localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+    } catch {
+      // 용량 초과 시 무시
+    }
+  }, [state, hydrated]);
+
+  const daysLeft = useMemo(() => {
+    if (!state.examDate || !todayIso) return 7;
+    const [ty, tm, td] = todayIso.split('-').map(Number);
+    const [ey, em, ed] = state.examDate.split('-').map(Number);
+    if (![ty, tm, td, ey, em, ed].every((n) => Number.isFinite(n))) return 7;
+    const diff = Math.ceil(
+      (Date.UTC(ey, em - 1, ed) - Date.UTC(ty, tm - 1, td)) / (1000 * 60 * 60 * 24)
+    );
+    return Math.max(1, diff);
+  }, [state.examDate, todayIso]);
+
+  const avgMastery = useMemo(() => {
+    if (state.units.length === 0) return 0;
+    const sum = state.units.reduce((acc, u) => acc + u.mastery, 0);
+    return Math.round(sum / state.units.length);
+  }, [state.units]);
+
+  const todayTasks = useMemo(() => state.plan.filter((t) => t.dayOffset === 0), [state.plan]);
+  const weakUnits = useMemo(() => state.units.filter((u) => u.mastery < 70), [state.units]);
+
+  const callApi = async <T,>(payload: Record<string, unknown>, label: string): Promise<T | null> => {
+    setErrorMsg('');
+    setStatusMsg('');
+    setLoading(label);
+    try {
+      const res = await fetch('/api/agent', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload),
+      });
+      const data = await res.json();
+      if (!res.ok) {
+        throw new Error(data.error || '요청 처리 중 오류가 발생했습니다.');
+      }
+      return data as T;
+    } catch (e) {
+      setErrorMsg(e instanceof Error ? e.message : '알 수 없는 오류');
+      return null;
+    } finally {
+      setLoading('');
+    }
+  };
+
+  // PDF 업로드 핸들러 (Vercel 4.5MB 제한 고려해 3.5MB 제한)
+  const handleFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    if (file.type !== 'application/pdf') {
+      setErrorMsg('PDF 파일만 업로드할 수 있습니다. 일반 텍스트는 아래 입력창에 붙여넣어 주세요.');
+      return;
+    }
+    if (file.size > 3.5 * 1024 * 1024) {
+      setErrorMsg('PDF 크기는 3.5MB 이하만 지원합니다. 핵심 페이지만 분할하거나 텍스트를 붙여넣어 주세요.');
+      return;
+    }
+    const reader = new FileReader();
+    reader.onload = () => {
+      const result = String(reader.result || '');
+      const base64 = result.includes(',') ? result.split(',')[1] : result;
+      setPdfBase64(base64);
+      setState((prev) => ({ ...prev, materialFileName: file.name }));
+      setErrorMsg('');
+      setStatusMsg(`PDF 파일(${file.name})이 메모리에 로드되었습니다.`);
+    };
+    reader.readAsDataURL(file);
+  };
+
+  // STEP 1: AI 자료 분석
+  const handleAnalyzeGoal = async () => {
+    if (!state.subject.trim()) {
+      setErrorMsg('과목명을 입력해 주세요.');
+      return;
+    }
+    if (!state.materialText.trim() && !pdfBase64) {
+      setErrorMsg('PDF 파일을 업로드하거나 강의자료 텍스트를 입력해 주세요.');
+      return;
+    }
+
+    const data = await callApi<{ units: UnitItem[] }>(
+      {
+        action: 'analyze_goal',
+        subject: state.subject,
+        examTrend: state.examTrend,
+        materialText: state.materialText,
+        pdfBase64: pdfBase64 || undefined,
+      },
+      '강의자료 분석 및 단원 구조화 중...'
+    );
+
+    if (data?.units) {
+      setState((prev) => ({ ...prev, units: data.units }));
+      if (data.units[0]) setSelectedUnitId(data.units[0].id);
+      setStatusMsg('단원 추출이 완료되었습니다. 아래에서 중요도·구성을 검토한 뒤 확정하세요.');
+    }
+  };
+
+  // STEP 1 사용자 검토: 단원 중요도 수정 / 삭제
+  const updateUnitImportance = (id: string, importance: Level3) => {
+    setState((prev) => ({
+      ...prev,
+      units: prev.units.map((u) => (u.id === id ? { ...u, importance } : u)),
+    }));
+  };
+
+  const removeUnit = (id: string) => {
+    setState((prev) => ({
+      ...prev,
+      units: prev.units.filter((u) => u.id !== id),
+    }));
+  };
+
+  // STEP 2: 실행계획 수립
+  const handleGeneratePlan = async () => {
+    if (state.units.length === 0) {
+      setErrorMsg('먼저 1단계에서 단원을 추출·확정해 주세요.');
+      return;
+    }
+
+    const data = await callApi<{ plan: DailyTask[] }>(
+      {
+        action: 'generate_plan',
+        subject: state.subject,
+        daysLeft,
+        dailyHours: state.dailyHours,
+        examTrend: state.examTrend,
+        units: state.units,
+      },
+      '맞춤형 시험 로드맵 수립 중...'
+    );
+
+    if (data?.plan) {
+      setState((prev) => ({ ...prev, plan: data.plan }));
+      setStatusMsg('시험 로드맵이 생성되었습니다. 개인 일정에 맞게 강도를 조정한 뒤 승인하세요.');
+    }
+  };
+
+  const updateTaskIntensity = (id: string, intensity: Intensity) => {
+    setState((prev) => ({
+      ...prev,
+      plan: prev.plan.map((t) => (t.id === id ? { ...t, intensity } : t)),
+    }));
+  };
+
+  // STEP 3-1: 일일 미션 체크 + Streak 갱신
+  const toggleTaskComplete = (id: string) => {
+    const todayStr = new Date().toISOString().split('T')[0];
+    setState((prev) => {
+      const updatedPlan = prev.plan.map((t) =>
+        t.id === id ? { ...t, completed: !t.completed } : t
+      );
+      const justCompletedAny = updatedPlan.some((t) => t.id === id && t.completed);
+      let nextStreak = prev.streak;
+      let nextLastDate = prev.lastStudiedDate;
+
+      if (justCompletedAny && prev.lastStudiedDate !== todayStr) {
+        const yesterday = new Date();
+        yesterday.setDate(yesterday.getDate() - 1);
+        const yStr = yesterday.toISOString().split('T')[0];
+        nextStreak = prev.lastStudiedDate === yStr ? prev.streak + 1 : Math.max(1, prev.streak + 1);
+        nextLastDate = todayStr;
+      }
+
+      return {
+        ...prev,
+        plan: updatedPlan,
+        streak: nextStreak,
+        lastStudiedDate: nextLastDate,
+      };
+    });
+  };
+
+  // STEP 3-1: 리마인드 발송 (웹 알림 + Discord Webhook)
+  const handleSendReminder = async () => {
+    const remaining = todayTasks.filter((t) => !t.completed);
+    const remainingCount = remaining.length;
+    const estMin = remaining.reduce((sum, t) => sum + (t.estimatedMinutes || 30), 0);
+
+    // 1) 브라우저 알림
+    if (typeof window !== 'undefined' && 'Notification' in window) {
+      const perm = await Notification.requestPermission();
+      if (perm === 'granted') {
+        new Notification('StudyLoop 학습 리마인드', {
+          body: `${state.subject || '전공'} 오늘 남은 미션 ${remainingCount}건 (약 ${estMin}분) · 현재 ${state.streak}일 연속 학습 중`,
+        });
+      }
+    }
+
+    // 2) Discord Webhook이 입력된 경우 서버 경유 전송
+    if (state.webhookUrl.trim()) {
+      const res = await callApi<{ ok: boolean }>(
+        {
+          action: 'send_reminder',
+          webhookUrl: state.webhookUrl.trim(),
+          subject: state.subject,
+          remainingCount,
+          estimatedMinutes: estMin,
+          streak: state.streak,
+        },
+        'Discord 리마인드 발송 중...'
+      );
+      if (res?.ok) {
+        setStatusMsg('브라우저 및 Discord 리마인드를 발송했습니다.');
+      }
+    } else {
+      setStatusMsg('브라우저 리마인드 알림을 확인해 주세요. (Discord URL 입력 시 메신저 전송 가능)');
+    }
+  };
+
+  // STEP 3-2: 정답 차단 스캐폴딩 튜터
+  const handleAskTutor = async () => {
+    if (!tutorInput.trim()) return;
+    const q = tutorInput.trim();
+    const userMsg = {
+      role: 'user' as const,
+      content: q,
+      timestamp: new Date().toLocaleTimeString(),
+    };
+
+    setState((prev) => ({
+      ...prev,
+      tutorHistory: [...prev.tutorHistory, userMsg],
+      hintCount: prev.hintCount + 1,
+    }));
+    setTutorInput('');
+
+    const data = await callApi<{ coreConcept: string; sourceRef: string; reply: string }>(
+      {
+        action: 'scaffold_tutor',
+        subject: state.subject,
+        question: q,
+        materialText: state.materialText,
+        pdfBase64: pdfBase64 || undefined,
+        history: [...state.tutorHistory, userMsg],
+      },
+      '자료 근거 검색 및 스캐폴딩 힌트 생성 중...'
+    );
+
+    if (data?.reply) {
+      setState((prev) => ({
+        ...prev,
+        tutorHistory: [
+          ...prev.tutorHistory,
+          {
+            role: 'assistant',
+            content: data.reply,
+            coreConcept: data.coreConcept,
+            sourceRef: data.sourceRef,
+            timestamp: new Date().toLocaleTimeString(),
+          },
+        ],
+      }));
+    }
+  };
+
+  // STEP 3-3: 적응형 퀴즈 생성
+  const handleGenerateQuiz = async (targetLevel: 1 | 2 | 3 = quizLevel) => {
+    const unit = state.units.find((u) => u.id === selectedUnitId) || state.units[0];
+    if (!unit) {
+      setErrorMsg('퀴즈를 생성할 단원이 없습니다. 1단계에서 단원을 먼저 확정해 주세요.');
+      return;
+    }
+    setQuizLevel(targetLevel);
+    setSelectedOption(null);
+    setQuizSubmitted(false);
+
+    const data = await callApi<{ quiz: QuizQuestion }>(
+      {
+        action: 'generate_quiz',
+        subject: state.subject,
+        unit,
+        level: targetLevel,
+        examTrend: state.examTrend,
+        materialText: state.materialText,
+        pdfBase64: pdfBase64 || undefined,
+      },
+      `Lv.${targetLevel} 적응형 퀴즈 출제 중...`
+    );
+
+    if (data?.quiz) {
+      setCurrentQuiz(data.quiz);
+    }
+  };
+
+  // STEP 3-3 & 4: 퀴즈 채점 → 단원 숙달도 갱신 + 오답노트 자동 등록
+  const handleSubmitQuiz = () => {
+    if (!currentQuiz || selectedOption === null) return;
+    setQuizSubmitted(true);
+    const isCorrect = selectedOption === currentQuiz.answerIndex;
+
+    setState((prev) => {
+      const updatedUnits = prev.units.map((u) => {
+        if (u.id !== selectedUnitId && u.title !== currentQuiz.unitTitle) return u;
+        const nextAttempts = u.attempts + 1;
+        const nextCorrect = u.correct + (isCorrect ? 1 : 0);
+        // 난이도 가중치를 반영한 숙달도 계산
+        const ratio = Math.round((nextCorrect / nextAttempts) * 100);
+        const bonus = isCorrect ? currentQuiz.level * 5 : -5;
+        const nextMastery = Math.max(0, Math.min(100, Math.round(ratio * 0.8 + bonus)));
+        return {
+          ...u,
+          attempts: nextAttempts,
+          correct: nextCorrect,
+          mastery: nextMastery,
+        };
+      });
+
+      const nextWrongNotes = isCorrect
+        ? prev.wrongNotes
+        : [
+            {
+              id: `wn_${Date.now()}`,
+              unitTitle: currentQuiz.unitTitle,
+              concept: currentQuiz.concept,
+              question: currentQuiz.question,
+              sourceRef: currentQuiz.sourceRef,
+              createdAt: new Date().toLocaleDateString(),
+            },
+            ...prev.wrongNotes,
+          ];
+
+      return {
+        ...prev,
+        units: updatedUnits,
+        wrongNotes: nextWrongNotes,
+      };
+    });
+  };
+
+  // STEP 5: 동적 재계획 제안 생성
+  const handleReplan = async () => {
+    const incompleteTasks = state.plan.filter((t) => !t.completed);
+    const data = await callApi<{ summary: string; plan: DailyTask[] }>(
+      {
+        action: 'replan',
+        subject: state.subject,
+        daysLeft,
+        dailyHours: state.dailyHours,
+        units: state.units,
+        incompleteTasks,
+        wrongNotes: state.wrongNotes,
+      },
+      '취약 단원 및 미이행 분량 기반 일정 재조정 중...'
+    );
+
+    if (data?.plan) {
+      setReplanSummary(data.summary);
+      setProposedPlan(data.plan);
+    }
+  };
+
+  // STEP 5 사용자 승인 → STEP 2~3으로 순환 반영
+  const handleApproveReplan = () => {
+    if (!proposedPlan) return;
+    setState((prev) => ({ ...prev, plan: proposedPlan }));
+    setProposedPlan(null);
+    setStatusMsg('재조정된 로드맵이 승인되어 실행 단계에 반영되었습니다.');
+    setStep(3);
+  };
+
+  const handleResetAll = () => {
+    if (!window.confirm('모든 학습 기록과 계획을 초기화하시겠습니까?')) return;
+    localStorage.removeItem(STORAGE_KEY);
+    setState({ ...initialState, examDate: getDefaultDate() });
+    setPdfBase64('');
+    setCurrentQuiz(null);
+    setProposedPlan(null);
+    setStep(1);
+  };
+
+  if (!hydrated) return null;
+
   return (
-    <div className="flex flex-col flex-1 items-center justify-center bg-zinc-50 font-sans dark:bg-black">
-      <main className="flex flex-1 w-full max-w-3xl flex-col items-center justify-between py-32 px-16 bg-white dark:bg-black sm:items-start">
-        <Image
-          className="dark:invert h-5 w-[100px]"
-          src="/next.svg"
-          alt="Next.js logo"
-          width={100}
-          height={20}
-          priority
-        />
-        <div className="flex flex-col items-center gap-6 text-center sm:items-start sm:text-left">
-          <h1 className="max-w-xs text-3xl font-semibold leading-10 tracking-tight text-black dark:text-zinc-50">
-            To get started, edit the{" "}
-            <code className="rounded bg-black/[.06] px-1.5 py-0.5 font-mono text-[0.9em] dark:bg-white/[.08]">
-              page.tsx
-            </code>{" "}
-            file.
-          </h1>
-          <p className="max-w-md text-lg leading-8 text-zinc-600 dark:text-zinc-400">
-            Looking for a starting point or more instructions? Head over to{" "}
-            <a
-              href="https://vercel.com/templates?framework=next.js&utm_source=create-next-app&utm_medium=appdir-template-tw&utm_campaign=create-next-app"
-              className="font-medium text-zinc-950 dark:text-zinc-50"
+    <div className="min-h-screen bg-slate-50 text-slate-900">
+      {/* 상단 대시보드 헤더 */}
+      <header className="sticky top-0 z-10 border-b border-slate-200 bg-white/95 backdrop-blur">
+        <div className="mx-auto flex max-w-5xl flex-wrap items-center justify-between gap-3 px-4 py-3">
+          <div>
+            <h1 className="text-lg font-bold tracking-tight text-slate-900">
+              StudyLoop <span className="text-xs font-medium text-indigo-600">Agentic AI Tutor</span>
+            </h1>
+            <p className="text-xs text-slate-500">
+              정답 차단 스캐폴딩 · 성과 연동 동적 시험 관리 에이전트
+            </p>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2 text-xs font-semibold">
+            <span className="rounded-full bg-slate-100 px-3 py-1 text-slate-700">
+              D-{daysLeft}
+            </span>
+            <span className="rounded-full bg-amber-100 px-3 py-1 text-amber-800">
+              🔥 연속 학습 {state.streak}일
+            </span>
+            <span className="rounded-full bg-indigo-100 px-3 py-1 text-indigo-800">
+              평균 숙달도 {avgMastery}%
+            </span>
+            <button
+              onClick={handleResetAll}
+              className="rounded-md border border-slate-200 px-2.5 py-1 text-slate-500 hover:bg-slate-100"
             >
-              Templates
-            </a>{" "}
-            or the{" "}
-            <a
-              href="https://nextjs.org/learn?utm_source=create-next-app&utm_medium=appdir-template-tw&utm_campaign=create-next-app"
-              className="font-medium text-zinc-950 dark:text-zinc-50"
+              초기화
+            </button>
+          </div>
+        </div>
+
+        {/* 5단계 워크플로우 탭 */}
+        <nav className="mx-auto flex max-w-5xl gap-1 overflow-x-auto px-4 pb-2">
+          {[
+            { id: 1, label: '1. 목표 설정' },
+            { id: 2, label: '2. 계획 수립' },
+            { id: 3, label: '3. 다단계 실행' },
+            { id: 4, label: '4. 결과 점검' },
+            { id: 5, label: '5. 피드백·재계획' },
+          ].map((item) => (
+            <button
+              key={item.id}
+              onClick={() => setStep(item.id as 1 | 2 | 3 | 4 | 5)}
+              className={`whitespace-nowrap rounded-lg px-3 py-1.5 text-xs font-semibold transition ${
+                step === item.id
+                  ? 'bg-indigo-600 text-white'
+                  : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
+              }`}
             >
-              Learning
-            </a>{" "}
-            center.
-          </p>
-        </div>
-        <div className="flex flex-col gap-4 text-base font-medium sm:flex-row">
-          <a
-            className="flex h-12 w-full items-center justify-center gap-2 rounded-full bg-foreground px-5 text-background transition-colors hover:bg-[#383838] dark:hover:bg-[#ccc] md:w-[158px]"
-            href="https://vercel.com/new?utm_source=create-next-app&utm_medium=appdir-template-tw&utm_campaign=create-next-app"
-            target="_blank"
-            rel="noopener noreferrer"
-          >
-            <Image
-              className="dark:invert h-[14px] w-4"
-              src="/vercel.svg"
-              alt="Vercel logomark"
-              width={16}
-              height={14}
-            />
-            Deploy Now
-          </a>
-          <a
-            className="flex h-12 w-full items-center justify-center rounded-full border border-solid border-black/[.08] px-5 transition-colors hover:border-transparent hover:bg-black/[.04] dark:border-white/[.145] dark:hover:bg-[#1a1a1a] md:w-[158px]"
-            href="https://nextjs.org/docs?utm_source=create-next-app&utm_medium=appdir-template-tw&utm_campaign=create-next-app"
-            target="_blank"
-            rel="noopener noreferrer"
-          >
-            Documentation
-          </a>
-        </div>
+              {item.label}
+            </button>
+          ))}
+        </nav>
+      </header>
+
+      <main className="mx-auto max-w-5xl space-y-4 px-4 py-6">
+        {/* 상태/에러 배너 */}
+        {loading && (
+          <div className="rounded-lg border border-indigo-200 bg-indigo-50 px-4 py-3 text-sm font-medium text-indigo-800">
+            ⏳ {loading}
+          </div>
+        )}
+        {errorMsg && (
+          <div className="rounded-lg border border-rose-200 bg-rose-50 px-4 py-3 text-sm font-medium text-rose-700">
+            ⚠️ {errorMsg}
+          </div>
+        )}
+        {statusMsg && (
+          <div className="rounded-lg border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm font-medium text-emerald-800">
+            ✅ {statusMsg}
+          </div>
+        )}
+
+        {/* STEP 1: 목표 설정 */}
+        {step === 1 && (
+          <section className="space-y-4 rounded-xl border border-slate-200 bg-white p-5 shadow-sm">
+            <div>
+              <h2 className="text-base font-bold">STEP 1. 목표 설정 및 전공 자료 분석</h2>
+              <p className="text-xs text-slate-500">
+                업로드한 자료는 비공개 세션 내에서만 근거 검색에 활용되며, AI가 추출한 단원은 사용자가 직접 검토·확정합니다.
+              </p>
+            </div>
+
+            <div className="grid gap-4 md:grid-cols-3">
+              <div>
+                <label className="mb-1 block text-xs font-semibold text-slate-700">과목명</label>
+                <input
+                  value={state.subject}
+                  onChange={(e) => setState({ ...state, subject: e.target.value })}
+                  placeholder="예: 재료열역학 2"
+                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+                />
+              </div>
+              <div>
+                <label className="mb-1 block text-xs font-semibold text-slate-700">시험 일자 (D-Day)</label>
+                <input
+                  type="date"
+                  value={state.examDate}
+                  onChange={(e) => setState({ ...state, examDate: e.target.value })}
+                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+                />
+              </div>
+              <div>
+                <label className="mb-1 block text-xs font-semibold text-slate-700">일일 가용 시간 (시간)</label>
+                <input
+                  type="number"
+                  min={0.5}
+                  max={12}
+                  step={0.5}
+                  value={state.dailyHours}
+                  onChange={(e) => setState({ ...state, dailyHours: Number(e.target.value) })}
+                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+                />
+              </div>
+            </div>
+
+            <div>
+              <label className="mb-1 block text-xs font-semibold text-slate-700">
+                교수 출제 경향 및 시험 범위 메모
+              </label>
+              <input
+                value={state.examTrend}
+                onChange={(e) => setState({ ...state, examTrend: e.target.value })}
+                placeholder="예: 유도 증명 40%, 상평형도 해석 및 계산 60%, 강의노트 예제 변형 다수"
+                className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+              />
+            </div>
+
+            <div className="grid gap-4 md:grid-cols-2">
+              <div className="rounded-lg border border-dashed border-slate-300 bg-slate-50 p-4">
+                <label className="mb-2 block text-xs font-semibold text-slate-700">
+                  강의자료 PDF 업로드 (3.5MB 이하)
+                </label>
+                <input
+                  type="file"
+                  accept="application/pdf"
+                  onChange={handleFileUpload}
+                  className="block w-full text-xs text-slate-600"
+                />
+                {state.materialFileName && (
+                  <p className="mt-2 text-xs text-indigo-700">
+                    로드된 파일: {state.materialFileName} {pdfBase64 ? '(활성)' : '(새로고침됨 - 재업로드 필요)'}
+                  </p>
+                )}
+              </div>
+
+              <div>
+                <label className="mb-1 block text-xs font-semibold text-slate-700">
+                  또는 강의노트·시험범위 텍스트 직접 붙여넣기
+                </label>
+                <textarea
+                  rows={4}
+                  value={state.materialText}
+                  onChange={(e) => setState({ ...state, materialText: e.target.value })}
+                  placeholder="PDF 대신 텍스트 요약본, 목차, 핵심 개념 정리본을 붙여넣어도 됩니다."
+                  className="w-full rounded-lg border border-slate-300 px-3 py-2 text-sm"
+                />
+              </div>
+            </div>
+
+            <button
+              onClick={handleAnalyzeGoal}
+              disabled={!!loading}
+              className="rounded-lg bg-indigo-600 px-4 py-2 text-sm font-semibold text-white hover:bg-indigo-700 disabled:opacity-50"
+            >
+              AI 자료 분석 및 단원 구조화 실행
+            </button>
+
+            {/* 사용자 검토 단계 */}
+            {state.units.length > 0 && (
+              <div className="mt-4 space-y-3 border-t border-slate-200 pt-4">
+                <div className="flex items-center justify-between">
+                  <h3 className="text-sm font-bold text-slate-800">
+                    [사용자 검토] AI 추출 단원 확인 및 가중치 조정
+                  </h3>
+                  <button
+                    onClick={() => setStep(2)}
+                    className="rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-semibold text-white hover:bg-slate-800"
+                  >
+                    검토 확정 → 2단계 계획 수립
+                  </button>
+                </div>
+
+                <div className="grid gap-3 md:grid-cols-2">
+                  {state.units.map((u) => (
+                    <div key={u.id} className="rounded-lg border border-slate-200 p-3">
+                      <div className="flex items-start justify-between gap-2">
+                        <p className="text-sm font-bold">{u.title}</p>
+                        <button
+                          onClick={() => removeUnit(u.id)}
+                          className="text-xs text-rose-500 hover:underline"
+                        >
+                          제외
+                        </button>
+                      </div>
+                      <div className="mt-2 flex items-center gap-2 text-xs">
+                        <span>중요도:</span>
+                        <select
+                          value={u.importance}
+                          onChange={(e) => updateUnitImportance(u.id, e.target.value as Level3)}
+                          className="rounded border border-slate-300 px-1.5 py-0.5"
+                        >
+                          <option value="상">상</option>
+                          <option value="중">중</option>
+                          <option value="하">하</option>
+                        </select>
+                        <span className="text-slate-500">· 예상 난이도: {u.difficulty}</span>
+                      </div>
+                      <div className="mt-2 flex flex-wrap gap-1">
+                        {u.keyConcepts.map((c, i) => (
+                          <span
+                            key={i}
+                            className="rounded bg-slate-100 px-2 py-0.5 text-[11px] text-slate-700"
+                          >
+                            {c}
+                          </span>
+                        ))}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+          </section>
+        )}
+
+        {/* STEP 2: 실행계획 수립 */}
+        {step === 2 && (
+          <section className="space-y-4 rounded-xl border border-slate-200 bg-white p-5 shadow-sm">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h2 className="text-base font-bold">STEP 2. 시험 로드맵 및 일일 할당량 수립</h2>
+                <p className="text-xs text-slate-500">
+                  확정된 단원 가중치와 잔여 기간(D-{daysLeft})을 기반으로 일자별 강도를 배분합니다.
+                </p>
+              </div>
+              <button
+                onClick={handleGeneratePlan}
+                disabled={!!loading}
+                className="rounded-lg bg-indigo-600 px-4 py-2 text-sm font-semibold text-white hover:bg-indigo-700 disabled:opacity-50"
+              >
+                AI 맞춤형 로드맵 생성
+              </button>
+            </div>
+
+            {state.plan.length > 0 && (
+              <div className="space-y-2">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-semibold text-slate-600">
+                    [사용자 검토] 개인 일정에 맞게 강도를 수정한 뒤 승인하세요.
+                  </span>
+                  <button
+                    onClick={() => setStep(3)}
+                    className="rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-semibold text-white"
+                  >
+                    로드맵 승인 → 3단계 학습 시작
+                  </button>
+                </div>
+
+                {state.plan.map((task) => (
+                  <div
+                    key={task.id}
+                    className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 p-3 text-sm"
+                  >
+                    <div>
+                      <span className="mr-2 rounded bg-indigo-50 px-2 py-0.5 text-xs font-bold text-indigo-700">
+                        {task.dateLabel}
+                      </span>
+                      <span className="font-semibold">{task.unitTitle}</span>
+                      <p className="mt-1 text-xs text-slate-600">{task.mission}</p>
+                    </div>
+                    <div className="flex items-center gap-2 text-xs">
+                      <span className="text-slate-500">{task.estimatedMinutes}분</span>
+                      <select
+                        value={task.intensity}
+                        onChange={(e) => updateTaskIntensity(task.id, e.target.value as Intensity)}
+                        className="rounded border border-slate-300 px-2 py-1"
+                      >
+                        <option value="집중">집중</option>
+                        <option value="보통">보통</option>
+                        <option value="복습">복습</option>
+                      </select>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </section>
+        )}
+
+        {/* STEP 3: 다단계 실행 (일일 미션/리마인드 + 스캐폴딩 튜터 + 적응형 퀴즈) */}
+        {step === 3 && (
+          <div className="space-y-4">
+            {/* 3-1. 습관 관리 및 리마인드 */}
+            <section className="rounded-xl border border-slate-200 bg-white p-5 shadow-sm">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <h2 className="text-base font-bold">① 오늘의 일일 미션 & 이탈 방지 리마인드</h2>
+                  <p className="text-xs text-slate-500">
+                    일일 할당량을 달성하면 연속 학습 일수(Streak)가 누적됩니다.
+                  </p>
+                </div>
+                <button
+                  onClick={handleSendReminder}
+                  className="rounded-lg border border-indigo-200 bg-indigo-50 px-3 py-1.5 text-xs font-semibold text-indigo-700 hover:bg-indigo-100"
+                >
+                  🔔 미완료 리마인드 테스트 발송
+                </button>
+              </div>
+
+              <div className="mt-3 space-y-2">
+                {todayTasks.length === 0 ? (
+                  <p className="text-xs text-slate-500">
+                    배정된 오늘 미션이 없습니다. 2단계에서 로드맵을 생성해 주세요.
+                  </p>
+                ) : (
+                  todayTasks.map((task) => (
+                    <label
+                      key={task.id}
+                      className="flex cursor-pointer items-center justify-between rounded-lg border border-slate-200 p-3 hover:bg-slate-50"
+                    >
+                      <div className="flex items-center gap-3">
+                        <input
+                          type="checkbox"
+                          checked={task.completed}
+                          onChange={() => toggleTaskComplete(task.id)}
+                          className="h-4 w-4 accent-indigo-600"
+                        />
+                        <div className={task.completed ? 'line-through opacity-50' : ''}>
+                          <p className="text-sm font-semibold">{task.unitTitle}</p>
+                          <p className="text-xs text-slate-600">{task.mission}</p>
+                        </div>
+                      </div>
+                      <span className="rounded bg-slate-100 px-2 py-0.5 text-xs text-slate-600">
+                        {task.intensity} · {task.estimatedMinutes}분
+                      </span>
+                    </label>
+                  ))
+                )}
+              </div>
+
+              <div className="mt-3 flex flex-wrap items-center gap-2 border-t border-slate-100 pt-3">
+                <input
+                  value={state.webhookUrl}
+                  onChange={(e) => setState({ ...state, webhookUrl: e.target.value })}
+                  placeholder="(선택) Discord Webhook URL 입력 시 메신저로 리마인드 발송"
+                  className="flex-1 rounded-lg border border-slate-300 px-3 py-1.5 text-xs"
+                />
+              </div>
+            </section>
+
+            {/* 3-2. 정답 제한형 스캐폴딩 튜터 + 3-3. 적응형 퀴즈 */}
+            <div className="grid gap-4 lg:grid-cols-2">
+              {/* 스캐폴딩 튜터 */}
+              <section className="flex flex-col rounded-xl border border-slate-200 bg-white p-5 shadow-sm">
+                <h2 className="text-base font-bold">② 정답 차단 스캐폴딩 튜터</h2>
+                <p className="mb-3 text-xs text-slate-500">
+                  문제를 질문해도 정답을 바로 주지 않으며, 원문 출처와 응용 방향만 단계적으로 안내합니다.
+                </p>
+
+                <div className="mb-3 h-72 space-y-2 overflow-y-auto rounded-lg bg-slate-50 p-3">
+                  {state.tutorHistory.length === 0 && (
+                    <p className="text-xs text-slate-400">
+                      막히는 전공 문제나 개념을 질문해 보세요. (예: &quot;엔트로피 변화량 계산할 때 가역 경로를 어떻게 잡아야 해?&quot;)
+                    </p>
+                  )}
+                  {state.tutorHistory.map((m, i) => (
+                    <div
+                      key={i}
+                      className={`rounded-lg p-2.5 text-xs ${
+                        m.role === 'user'
+                          ? 'ml-8 bg-indigo-600 text-white'
+                          : 'mr-4 border border-slate-200 bg-white text-slate-800'
+                      }`}
+                    >
+                      {m.coreConcept && (
+                        <div className="mb-1 flex flex-wrap gap-1">
+                          <span className="rounded bg-indigo-50 px-1.5 py-0.5 text-[11px] font-bold text-indigo-700">
+                            개념: {m.coreConcept}
+                          </span>
+                          {m.sourceRef && (
+                            <span className="rounded bg-emerald-50 px-1.5 py-0.5 text-[11px] font-semibold text-emerald-700">
+                              출처(교차검증): {m.sourceRef}
+                            </span>
+                          )}
+                        </div>
+                      )}
+                      <p className="whitespace-pre-wrap leading-relaxed">{m.content}</p>
+                    </div>
+                  ))}
+                </div>
+
+                <div className="mt-auto flex gap-2">
+                  <input
+                    value={tutorInput}
+                    onChange={(e) => setTutorInput(e.target.value)}
+                    onKeyDown={(e) => e.key === 'Enter' && handleAskTutor()}
+                    placeholder="질문 입력 (정답 대신 개념 힌트 제공)"
+                    className="flex-1 rounded-lg border border-slate-300 px-3 py-2 text-xs"
+                  />
+                  <button
+                    onClick={handleAskTutor}
+                    disabled={!!loading}
+                    className="rounded-lg bg-indigo-600 px-3 py-2 text-xs font-semibold text-white"
+                  >
+                    질문
+                  </button>
+                </div>
+              </section>
+
+              {/* 적응형 퀴즈 */}
+              <section className="rounded-xl border border-slate-200 bg-white p-5 shadow-sm">
+                <h2 className="text-base font-bold">③ 기초 → 응용 적응형 퀴즈</h2>
+                <p className="mb-3 text-xs text-slate-500">
+                  낮은 난이도부터 개념을 확인하며, 오답 시 자동으로 취약 개념 오답노트에 등록됩니다.
+                </p>
+
+                <div className="mb-3 flex flex-wrap gap-2">
+                  <select
+                    value={selectedUnitId}
+                    onChange={(e) => setSelectedUnitId(e.target.value)}
+                    className="flex-1 rounded-lg border border-slate-300 px-2 py-1.5 text-xs"
+                  >
+                    {state.units.map((u) => (
+                      <option key={u.id} value={u.id}>
+                        {u.title} (숙달도 {u.mastery}%)
+                      </option>
+                    ))}
+                  </select>
+                  <select
+                    value={quizLevel}
+                    onChange={(e) => setQuizLevel(Number(e.target.value) as 1 | 2 | 3)}
+                    className="rounded-lg border border-slate-300 px-2 py-1.5 text-xs"
+                  >
+                    <option value={1}>Lv.1 기초</option>
+                    <option value={2}>Lv.2 응용</option>
+                    <option value={3}>Lv.3 심화</option>
+                  </select>
+                  <button
+                    onClick={() => handleGenerateQuiz(quizLevel)}
+                    disabled={!!loading}
+                    className="rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-semibold text-white"
+                  >
+                    퀴즈 출제
+                  </button>
+                </div>
+
+                {currentQuiz && (
+                  <div className="space-y-3 rounded-lg border border-slate-200 bg-slate-50 p-3">
+                    <div className="flex items-center justify-between text-[11px] font-semibold text-indigo-700">
+                      <span>Lv.{currentQuiz.level} · {currentQuiz.concept}</span>
+                      <span>근거: {currentQuiz.sourceRef}</span>
+                    </div>
+                    <p className="text-sm font-semibold text-slate-900">{currentQuiz.question}</p>
+                    <div className="space-y-1.5">
+                      {currentQuiz.options.map((opt, idx) => (
+                        <button
+                          key={idx}
+                          disabled={quizSubmitted}
+                          onClick={() => setSelectedOption(idx)}
+                          className={`block w-full rounded-lg border px-3 py-2 text-left text-xs transition ${
+                            quizSubmitted
+                              ? idx === currentQuiz.answerIndex
+                                ? 'border-emerald-500 bg-emerald-50 font-bold text-emerald-800'
+                                : selectedOption === idx
+                                  ? 'border-rose-400 bg-rose-50 text-rose-700'
+                                  : 'border-slate-200 bg-white'
+                              : selectedOption === idx
+                                ? 'border-indigo-600 bg-indigo-50 font-semibold'
+                                : 'border-slate-200 bg-white hover:bg-slate-100'
+                          }`}
+                        >
+                          {idx + 1}. {opt}
+                        </button>
+                      ))}
+                    </div>
+
+                    {!quizSubmitted ? (
+                      <button
+                        onClick={handleSubmitQuiz}
+                        disabled={selectedOption === null}
+                        className="w-full rounded-lg bg-indigo-600 py-2 text-xs font-semibold text-white disabled:opacity-40"
+                      >
+                        정답 제출 및 숙달도 반영
+                      </button>
+                    ) : (
+                      <div className="space-y-2 rounded-lg bg-white p-3 text-xs">
+                        <p className="font-bold">
+                          {selectedOption === currentQuiz.answerIndex
+                            ? '✅ 정답입니다! 다음 단계 문제에 도전해 보세요.'
+                            : '❌ 오답입니다. 취약 개념 오답노트에 자동 등록되었습니다.'}
+                        </p>
+                        <p className="text-slate-600">{currentQuiz.explanation}</p>
+                        <p className="text-[11px] text-emerald-700">
+                          ※ AI 해설 출처({currentQuiz.sourceRef})를 원문과 교차 확인하세요.
+                        </p>
+                        <div className="flex gap-2 pt-1">
+                          {selectedOption === currentQuiz.answerIndex && quizLevel < 3 && (
+                            <button
+                              onClick={() => handleGenerateQuiz((quizLevel + 1) as 2 | 3)}
+                              className="rounded bg-indigo-600 px-3 py-1.5 font-semibold text-white"
+                            >
+                              Lv.{quizLevel + 1} 응용 문제 도전 →
+                            </button>
+                          )}
+                          <button
+                            onClick={() => setStep(4)}
+                            className="rounded border border-slate-300 px-3 py-1.5 font-semibold text-slate-700"
+                          >
+                            4단계 결과 점검 보기
+                          </button>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
+              </section>
+            </div>
+          </div>
+        )}
+
+        {/* STEP 4: 결과 점검 */}
+        {step === 4 && (
+          <section className="space-y-4 rounded-xl border border-slate-200 bg-white p-5 shadow-sm">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h2 className="text-base font-bold">STEP 4. 학습 결과 정량 진단 및 취약 개념 점검</h2>
+                <p className="text-xs text-slate-500">
+                  숙달도 70% 미만 단원은 취약 단원으로 분류되어 5단계 동적 재계획의 우선 대상이 됩니다.
+                </p>
+              </div>
+              <button
+                onClick={() => setStep(5)}
+                className="rounded-lg bg-indigo-600 px-4 py-2 text-xs font-semibold text-white"
+              >
+                5단계 동적 일정 재조정으로 이동 →
+              </button>
+            </div>
+
+            <div className="grid gap-3 md:grid-cols-3">
+              <div className="rounded-lg bg-slate-50 p-3">
+                <p className="text-xs text-slate-500">미션 이행률</p>
+                <p className="text-lg font-bold">
+                  {state.plan.length > 0
+                    ? Math.round(
+                        (state.plan.filter((t) => t.completed).length / state.plan.length) * 100
+                      )
+                    : 0}
+                  %
+                </p>
+              </div>
+              <div className="rounded-lg bg-slate-50 p-3">
+                <p className="text-xs text-slate-500">힌트 요청 횟수</p>
+                <p className="text-lg font-bold">{state.hintCount}회</p>
+              </div>
+              <div className="rounded-lg bg-slate-50 p-3">
+                <p className="text-xs text-slate-500">취약 단원 수 (70% 미만)</p>
+                <p className="text-lg font-bold text-rose-600">{weakUnits.length}개</p>
+              </div>
+            </div>
+
+            <div className="space-y-2">
+              <h3 className="text-sm font-bold">단원별 숙달도(Mastery) 게이지</h3>
+              {state.units.map((u) => (
+                <div key={u.id} className="rounded-lg border border-slate-200 p-3">
+                  <div className="mb-1 flex items-center justify-between text-xs font-semibold">
+                    <span>
+                      {u.title}{' '}
+                      {u.mastery < 70 && (
+                        <span className="ml-1 rounded bg-rose-100 px-1.5 py-0.5 text-[10px] text-rose-700">
+                          보강 필요
+                        </span>
+                      )}
+                    </span>
+                    <span>
+                      {u.mastery}% ({u.correct}/{u.attempts} 정답)
+                    </span>
+                  </div>
+                  <div className="h-2.5 w-full overflow-hidden rounded-full bg-slate-100">
+                    <div
+                      className={`h-full transition-all ${
+                        u.mastery >= 70 ? 'bg-emerald-500' : 'bg-rose-500'
+                      }`}
+                      style={{ width: `${u.mastery}%` }}
+                    />
+                  </div>
+                </div>
+              ))}
+            </div>
+
+            <div className="space-y-2">
+              <h3 className="text-sm font-bold">취약 개념 오답노트 (사용자 검토 및 삭제 가능)</h3>
+              {state.wrongNotes.length === 0 ? (
+                <p className="text-xs text-slate-400">등록된 오답이 없습니다.</p>
+              ) : (
+                state.wrongNotes.map((w) => (
+                  <div
+                    key={w.id}
+                    className="flex items-start justify-between gap-2 rounded-lg border border-rose-100 bg-rose-50/40 p-3 text-xs"
+                  >
+                    <div>
+                      <p className="font-bold text-slate-800">
+                        [{w.unitTitle}] {w.concept}
+                      </p>
+                      <p className="mt-0.5 text-slate-600">{w.question}</p>
+                      <p className="mt-0.5 text-[11px] text-emerald-700">출처: {w.sourceRef}</p>
+                    </div>
+                    <button
+                      onClick={() =>
+                        setState((prev) => ({
+                          ...prev,
+                          wrongNotes: prev.wrongNotes.filter((item) => item.id !== w.id),
+                        }))
+                      }
+                      className="whitespace-nowrap text-slate-500 hover:text-slate-900"
+                    >
+                      검토 완료
+                    </button>
+                  </div>
+                ))
+              )}
+            </div>
+          </section>
+        )}
+
+        {/* STEP 5: 피드백 및 개선 (동적 재계획) */}
+        {step === 5 && (
+          <section className="space-y-4 rounded-xl border border-slate-200 bg-white p-5 shadow-sm">
+            <div>
+              <h2 className="text-base font-bold">STEP 5. 피드백 반영 및 잔여 일정 동적 재조정</h2>
+              <p className="text-xs text-slate-500">
+                미완료 미션({state.plan.filter((t) => !t.completed).length}건)과 숙달도 70% 미만 단원({weakUnits.length}개)을 반영해 잔여 일정을 재설계합니다.
+              </p>
+            </div>
+
+            <button
+              onClick={handleReplan}
+              disabled={!!loading}
+              className="rounded-lg bg-indigo-600 px-4 py-2 text-sm font-semibold text-white hover:bg-indigo-700 disabled:opacity-50"
+            >
+              AI 동적 재계획(Dynamic Re-planning) 실행
+            </button>
+
+            {proposedPlan && (
+              <div className="space-y-3 rounded-lg border border-indigo-200 bg-indigo-50/40 p-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h3 className="text-sm font-bold text-indigo-900">
+                    [사용자 승인 대기] AI 재조정 로드맵 제안
+                  </h3>
+                  <button
+                    onClick={handleApproveReplan}
+                    className="rounded-lg bg-indigo-600 px-3 py-1.5 text-xs font-semibold text-white"
+                  >
+                    수정 일정 승인 및 학습 사이클 반영 →
+                  </button>
+                </div>
+                <p className="text-xs leading-relaxed text-slate-700">{replanSummary}</p>
+                <div className="space-y-2">
+                  {proposedPlan.map((task) => (
+                    <div
+                      key={task.id}
+                      className="rounded-lg border border-slate-200 bg-white p-2.5 text-xs"
+                    >
+                      <span className="mr-2 font-bold text-indigo-700">{task.dateLabel}</span>
+                      <span className="font-semibold">{task.unitTitle}</span> ({task.intensity} ·{' '}
+                      {task.estimatedMinutes}분)
+                      <p className="mt-1 text-slate-600">{task.mission}</p>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+          </section>
+        )}
       </main>
     </div>
   );
