@@ -5,6 +5,17 @@ import type { User } from '@supabase/supabase-js';
 import AuthModal from '@/components/AuthModal';
 import MathText from '@/components/MathText';
 import MobileBottomNav from '@/components/MobileBottomNav';
+import {
+  buildPlannerMetadata,
+  buildPlanningDays,
+  DailyBudgetSettingsCard,
+  makeUnitCompositeKey,
+  PlanDraftReviewCard,
+  ReplanDiffModal,
+  syncExamsWithCourses,
+  type PlanAlternative,
+  type PlannerStrategy,
+} from '@/components/planner';
 import ChunkyButton from '@/components/ui/ChunkyButton';
 import QuizFeedbackBar from '@/components/ui/QuizFeedbackBar';
 import StudyCard from '@/components/ui/StudyCard';
@@ -14,10 +25,27 @@ import {
   createEmptyCourse,
   createSampleCourse,
   deleteCourse,
+  generateUuid,
   getDefaultDate,
   loadCourses,
   saveCourse,
 } from '@/lib/courseStore';
+import {
+  optimizeStudyPlan,
+  seoulDate,
+  type DayBudget,
+  type Exam,
+  type PlanDraft,
+} from '@/lib/planner';
+import { toDailyTasksByCourse, toPlanningUnits } from '@/lib/plannerAdapter';
+import {
+  approveAndSavePlan,
+  loadActivePlan,
+  loadStudySettings,
+  saveStudySettings,
+  setMissionCompleted,
+  type StoredPlan,
+} from '@/lib/planStore';
 import type {
   AgentState,
   DailyTask,
@@ -60,12 +88,28 @@ export default function StudyLoopPage() {
   const [selectedOption, setSelectedOption] = useState<number | null>(null);
   const [quizSubmitted, setQuizSubmitted] = useState(false);
 
-  // Step 5 재계획 제안 미리보기 (사용자 승인 전 단계)
+  // Step 5 재계획 제안 미리보기 (기존 단일 과목 하위 호환용)
   const [proposedPlan, setProposedPlan] = useState<DailyTask[] | null>(null);
   const [replanSummary, setReplanSummary] = useState('');
   const [todayIso, setTodayIso] = useState('');
 
+  // 다중 과목 통합 학습계획 (planner.ts + plannerAdapter.ts + planStore.ts) 상태
+  const [dailyBaseMinutes, setDailyBaseMinutes] = useState<number>(180);
+  const [plannerDays, setPlannerDays] = useState<DayBudget[]>([]);
+  const [customExams, setCustomExams] = useState<Exam[]>([]);
+  const [hasSavedSettings, setHasSavedSettings] = useState<boolean>(false);
+  const [activePlan, setActivePlan] = useState<StoredPlan | null>(null);
+  const [planDraft, setPlanDraft] = useState<PlanDraft | null>(null);
+  const [plannerStrategy, setPlannerStrategy] = useState<PlannerStrategy>('BALANCED');
+  const [excludedUnitKeys, setExcludedUnitKeys] = useState<string[]>([]);
+  const [plannerNotice, setPlannerNotice] = useState<string>('');
+  const [diffModalOpen, setDiffModalOpen] = useState<boolean>(false);
+  const [planActionBusy, setPlanActionBusy] = useState<boolean>(false);
+  const [busyMissionIds, setBusyMissionIds] = useState<Record<string, boolean>>({});
+  const [todayViewScope, setTodayViewScope] = useState<'course' | 'all'>('course');
+
   const lastLoadedUserKeyRef = useRef<string>('__INIT__');
+  const loadRequestSeqRef = useRef<number>(0);
   const lastEditedCourseIdRef = useRef<string>('');
   const coursesRef = useRef<AgentState[]>(courses);
   coursesRef.current = courses;
@@ -93,12 +137,22 @@ export default function StudyLoopPage() {
     const userKey = nextUser ? nextUser.id : '__GUEST__';
     if (lastLoadedUserKeyRef.current === userKey) return;
     lastLoadedUserKeyRef.current = userKey;
+    const seq = ++loadRequestSeqRef.current;
+    const resolvedUserId = nextUser ? nextUser.id : null;
 
     setUser(nextUser);
     setErrorMsg('');
+    setPlannerNotice('');
+    setPlanDraft(null);
+    setDiffModalOpen(false);
+    setExcludedUnitKeys([]);
+    setPlannerStrategy('BALANCED');
+    setBusyMissionIds({});
 
     try {
-      let loaded = await loadCourses(nextUser ? nextUser.id : null);
+      let loaded = await loadCourses(resolvedUserId);
+      if (loadRequestSeqRef.current !== seq) return;
+
       if (loaded.length === 0) {
         const sample = createSampleCourse();
         loaded = [sample];
@@ -107,6 +161,7 @@ export default function StudyLoopPage() {
         } else {
           await saveCourse(sample, null, loaded);
         }
+        if (loadRequestSeqRef.current !== seq) return;
       }
 
       setCourses(loaded);
@@ -119,24 +174,61 @@ export default function StudyLoopPage() {
       setProposedPlan(null);
       setReplanSummary('');
       setSaveStatus('saved');
+
+      // 통합 학습계획 설정 및 활성 계획 조회 (계정 오류 시 게스트로 폴백하지 않음)
+      try {
+        const [storedSettings, storedPlan] = await Promise.all([
+          loadStudySettings(resolvedUserId),
+          loadActivePlan(resolvedUserId),
+        ]);
+        if (loadRequestSeqRef.current !== seq) return;
+
+        if (storedSettings) {
+          setDailyBaseMinutes(storedSettings.dailyBaseMinutes);
+          setPlannerDays([...storedSettings.days]);
+          setCustomExams([...storedSettings.exams]);
+          setHasSavedSettings(true);
+        } else {
+          setDailyBaseMinutes(180);
+          setPlannerDays([]);
+          setCustomExams([]);
+          setHasSavedSettings(false);
+        }
+        setActivePlan(storedPlan);
+      } catch (plannerError) {
+        if (loadRequestSeqRef.current !== seq) return;
+        setActivePlan(null);
+        setHasSavedSettings(false);
+        setPlannerDays([]);
+        setCustomExams([]);
+        setPlannerNotice(
+          plannerError instanceof Error
+            ? `통합 학습계획 불러오기 안내: ${plannerError.message}`
+            : '통합 학습계획 저장소를 아직 불러오지 못했습니다.'
+        );
+      }
     } catch (e) {
+      if (loadRequestSeqRef.current !== seq) return;
       const fallback = [createSampleCourse()];
       setCourses(fallback);
       setActiveCourseId(fallback[0].id);
       setSelectedUnitId(fallback[0].units[0]?.id || '');
+      setActivePlan(null);
       setErrorMsg(
         e instanceof Error
           ? `과목 불러오기 오류: ${e.message}`
           : '과목 데이터를 불러오지 못했습니다.'
       );
     } finally {
-      setHydrated(true);
+      if (loadRequestSeqRef.current === seq) {
+        setHydrated(true);
+      }
     }
   }, []);
 
   // 초기 세션 확인 및 Supabase Auth 구독
   useEffect(() => {
-    setTodayIso(new Date().toISOString().split('T')[0]);
+    setTodayIso(seoulDate(new Date()));
 
     if (!supabase) {
       void syncCoursesForUser(null);
@@ -197,6 +289,49 @@ export default function StudyLoopPage() {
     return () => window.clearTimeout(timer);
   }, [dirtyVersion, hydrated, user, activeCourseId]);
 
+  const { courseMetas, unitMetas } = useMemo(
+    () => buildPlannerMetadata(courses),
+    [courses]
+  );
+
+  const syncedExams = useMemo(
+    () => syncExamsWithCourses(courses, customExams),
+    [courses, customExams]
+  );
+
+  const projectionResult = useMemo(() => {
+    if (!activePlan || !todayIso) return { map: null as Map<string, DailyTask[]> | null, error: '' };
+    try {
+      return {
+        map: toDailyTasksByCourse(courses, activePlan, todayIso),
+        error: '',
+      };
+    } catch (e) {
+      return {
+        map: null as Map<string, DailyTask[]> | null,
+        error:
+          e instanceof Error
+            ? `${e.message} (과목·단원이 변경되었다면 5단계에서 통합 재계획을 실행해 주세요.)`
+            : '승인된 통합 계획을 현재 과목 목록에 반영할 수 없습니다.',
+      };
+    }
+  }, [courses, activePlan, todayIso]);
+
+  const displayedCourseTasks = useMemo<DailyTask[]>(() => {
+    if (!activeCourse) return [];
+    if (projectionResult.map) {
+      return projectionResult.map.get(activeCourse.id) ?? [];
+    }
+    return activeCourse.plan;
+  }, [activeCourse, projectionResult.map]);
+
+  const todayAllMissions = useMemo(() => {
+    if (!activePlan || !todayIso) return [];
+    return activePlan.missions.filter(
+      (m) => m.scheduledDate === todayIso && m.status !== 'MISSED' && m.status !== 'SKIPPED'
+    );
+  }, [activePlan, todayIso]);
+
   const daysLeft = useMemo(() => {
     if (!activeCourse?.examDate || !todayIso) return 7;
     const [ty, tm, td] = todayIso.split('-').map(Number);
@@ -215,8 +350,8 @@ export default function StudyLoopPage() {
   }, [activeCourse]);
 
   const todayTasks = useMemo(
-    () => (activeCourse ? activeCourse.plan.filter((t) => t.dayOffset === 0) : []),
-    [activeCourse]
+    () => displayedCourseTasks.filter((t) => t.dayOffset === 0),
+    [displayedCourseTasks]
   );
 
   const weakUnits = useMemo(
@@ -230,8 +365,8 @@ export default function StudyLoopPage() {
   );
 
   const totalCompletedCount = useMemo(
-    () => (activeCourse ? activeCourse.plan.filter((t) => t.completed).length : 0),
-    [activeCourse]
+    () => displayedCourseTasks.filter((t) => t.completed).length,
+    [displayedCourseTasks]
   );
 
   // 과목 전환
@@ -446,7 +581,234 @@ export default function StudyLoopPage() {
     }));
   };
 
-  // STEP 2: 실행계획 수립
+  // 다중 과목 통합 학습계획: 최신 활성 계획 재조회
+  const handleRefreshActivePlan = async (): Promise<StoredPlan | null> => {
+    const resolvedUserId = user?.id ?? null;
+    try {
+      const latest = await loadActivePlan(resolvedUserId);
+      setActivePlan(latest);
+      setPlannerNotice('');
+      return latest;
+    } catch (e) {
+      const message =
+        e instanceof Error ? e.message : '최신 학습계획을 불러오지 못했습니다.';
+      setPlannerNotice(`통합 학습계획 조회 오류: ${message}`);
+      return activePlan;
+    }
+  };
+
+  // 다중 과목 통합 학습계획: 설정 저장 + 엔진 초안 계산
+  const handleCalculateIntegratedDraft = async (options?: {
+    strategyOverride?: PlannerStrategy;
+    dailyBaseOverride?: number;
+    daysOverride?: DayBudget[];
+    examsOverride?: Exam[];
+    excludedOverride?: string[];
+    isReplan?: boolean;
+  }) => {
+    const resolvedUserId = user?.id ?? null;
+    const startDate = todayIso || seoulDate(new Date());
+    const targetBase = options?.dailyBaseOverride ?? dailyBaseMinutes;
+    const targetDays = options?.daysOverride ?? plannerDays;
+    const targetExams = options?.examsOverride ?? syncedExams;
+    const targetStrategy = options?.strategyOverride ?? plannerStrategy;
+    const targetExcluded = options?.excludedOverride ?? excludedUnitKeys;
+
+    setErrorMsg('');
+    setStatusMsg('');
+    setPlannerNotice('');
+    setPlanActionBusy(true);
+
+    try {
+      // 승인 전 최신 활성 계획 기준으로 계산해 동시성/완료 이력 불일치를 줄임
+      let latestPlan = activePlan;
+      try {
+        latestPlan = await loadActivePlan(resolvedUserId);
+        setActivePlan(latestPlan);
+      } catch {
+        // 아직 마이그레이션 미적용 등 조회 실패 시 현재 상태 유지 후 저장 단계에서 명확히 안내
+      }
+
+      const fullDays = buildPlanningDays(
+        startDate,
+        courses,
+        targetDays,
+        targetBase,
+        targetExams
+      );
+
+      const savedSettings = await saveStudySettings(resolvedUserId, {
+        dailyBaseMinutes: targetBase,
+        days: fullDays,
+        exams: targetExams,
+      });
+
+      setDailyBaseMinutes(savedSettings.dailyBaseMinutes);
+      setPlannerDays([...savedSettings.days]);
+      setCustomExams([...savedSettings.exams]);
+      setHasSavedSettings(true);
+      setPlannerStrategy(targetStrategy);
+      setExcludedUnitKeys(targetExcluded);
+
+      const excludedSet = new Set(targetExcluded);
+      const allUnits = toPlanningUnits(courses, latestPlan);
+      const unitsForPlan = allUnits.filter(
+        (u) => !excludedSet.has(makeUnitCompositeKey(u.courseId, u.unitId))
+      );
+
+      if (unitsForPlan.length === 0) {
+        setErrorMsg(
+          allUnits.length === 0
+            ? '계획에 포함할 단원이 없습니다. 1단계에서 과목별 단원을 먼저 확정해 주세요.'
+            : '모든 단원이 범위에서 제외되었습니다. 제외된 단원을 복원한 뒤 다시 계산해 주세요.'
+        );
+        return;
+      }
+
+      const draft = optimizeStudyPlan({
+        id: generateUuid(),
+        startDate,
+        units: unitsForPlan,
+        days: savedSettings.days,
+        exams: savedSettings.exams,
+        currentPlan: latestPlan,
+        strategy: targetStrategy,
+      });
+
+      setPlanDraft(draft);
+      setStatusMsg(
+        options?.isReplan
+          ? '완료 이력을 보존한 다중 과목 동적 재계획 초안이 계산되었습니다. 변경 비교를 확인한 뒤 승인하세요.'
+          : draft.deficitMinutes > 0
+            ? `통합 학습계획 초안이 계산되었습니다. 가용 시간이 ${draft.deficitMinutes}분 부족하므로 대안 3종을 검토해 보세요.`
+            : '다중 과목 통합 학습계획 초안이 계산되었습니다. 미리보기를 확인한 뒤 승인하세요.'
+      );
+    } catch (e) {
+      setErrorMsg(
+        e instanceof Error
+          ? `통합 학습계획 계산 오류: ${e.message}`
+          : '통합 학습계획 계산 중 오류가 발생했습니다.'
+      );
+    } finally {
+      setPlanActionBusy(false);
+    }
+  };
+
+  // 시간 부족 시 대안 3종 적용
+  const handleApplyShortageAlternative = (alternative: PlanAlternative) => {
+    if (alternative.kind === 'HIGH_PRIORITY_FOCUS') {
+      void handleCalculateIntegratedDraft({
+        strategyOverride: 'HIGH_PRIORITY_FOCUS',
+        isReplan: step === 5,
+      });
+      return;
+    }
+
+    if (alternative.kind === 'INCREASE_BUDGET') {
+      const nextBase = Math.min(1440, dailyBaseMinutes + alternative.extraMinutesPerDay);
+      void handleCalculateIntegratedDraft({
+        dailyBaseOverride: nextBase,
+        isReplan: step === 5,
+      });
+      return;
+    }
+
+    if (alternative.kind === 'TRIM_SCOPE') {
+      const nextExcluded = Array.from(
+        new Set([
+          ...excludedUnitKeys,
+          ...alternative.units.map((u) => makeUnitCompositeKey(u.courseId, u.unitId)),
+        ])
+      );
+      void handleCalculateIntegratedDraft({
+        excludedOverride: nextExcluded,
+        isReplan: step === 5,
+      });
+    }
+  };
+
+  // 통합 학습계획 초안 승인 (원자적 RPC / 게스트 잠금 저장)
+  const handleApproveIntegratedPlan = async (draftToApprove: PlanDraft) => {
+    const resolvedUserId = user?.id ?? null;
+    setErrorMsg('');
+    setStatusMsg('');
+    setPlanActionBusy(true);
+
+    try {
+      const approved = await approveAndSavePlan(resolvedUserId, draftToApprove);
+      setActivePlan(approved);
+      setPlanDraft(null);
+      setDiffModalOpen(false);
+      setExcludedUnitKeys([]);
+      setPlannerNotice('');
+      setStatusMsg(
+        `통합 학습계획 v${approved.version}이 승인되어 전체 과목 일정에 반영되었습니다.`
+      );
+      setStep(3);
+    } catch (e) {
+      const message =
+        e instanceof Error ? e.message : '학습계획 승인 저장 중 오류가 발생했습니다.';
+      setErrorMsg(message);
+      await handleRefreshActivePlan();
+    } finally {
+      setPlanActionBusy(false);
+    }
+  };
+
+  const handleRejectIntegratedDraft = () => {
+    setPlanDraft(null);
+    setDiffModalOpen(false);
+    setStatusMsg('통합 학습계획 초안을 취소했습니다.');
+  };
+
+  // 통합 계획 미션 완료/해제 (저장 중 체크박스 잠금 + 완료 시 스트릭 갱신)
+  const handleToggleIntegratedMission = async (missionId: string, nextCompleted: boolean) => {
+    if (!activePlan || busyMissionIds[missionId]) return;
+    const resolvedUserId = user?.id ?? null;
+    const todayStr = todayIso || seoulDate(new Date());
+
+    setErrorMsg('');
+    setBusyMissionIds((prev) => ({ ...prev, [missionId]: true }));
+
+    try {
+      const updated = await setMissionCompleted(
+        resolvedUserId,
+        activePlan.version,
+        missionId,
+        nextCompleted
+      );
+      setActivePlan(updated);
+
+      if (nextCompleted) {
+        updateActiveCourse((prev) => {
+          if (prev.lastStudiedDate === todayStr) return prev;
+          const yesterdayStr = seoulDate(new Date(Date.now() - 86_400_000));
+          const nextStreak =
+            prev.lastStudiedDate === yesterdayStr
+              ? prev.streak + 1
+              : Math.max(1, prev.streak + 1);
+          return {
+            ...prev,
+            streak: nextStreak,
+            lastStudiedDate: todayStr,
+          };
+        });
+      }
+    } catch (e) {
+      setErrorMsg(
+        e instanceof Error ? e.message : '미션 완료 상태를 저장하지 못했습니다.'
+      );
+      await handleRefreshActivePlan();
+    } finally {
+      setBusyMissionIds((prev) => {
+        const next = { ...prev };
+        delete next[missionId];
+        return next;
+      });
+    }
+  };
+
+  // STEP 2: 기존 단일 과목 AI 로드맵 생성 (하위 호환)
   const handleGeneratePlan = async () => {
     if (!activeCourse) return;
     if (activeCourse.units.length === 0) {
@@ -468,7 +830,7 @@ export default function StudyLoopPage() {
 
     if (data?.plan) {
       updateActiveCourse((prev) => ({ ...prev, plan: data.plan }));
-      setStatusMsg('시험 로드맵이 생성되었습니다. 개인 일정에 맞게 강도를 조정한 뒤 승인하세요.');
+      setStatusMsg('단일 과목 AI 로드맵이 생성되었습니다.');
     }
   };
 
@@ -479,9 +841,17 @@ export default function StudyLoopPage() {
     }));
   };
 
-  // STEP 3-1: 일일 미션 체크 + Streak 갱신
+  // STEP 3-1: 일일 미션 체크 + Streak 갱신 (통합 계획 우선, 미승인 시 기존 과목 계획 사용)
   const toggleTaskComplete = (id: string) => {
-    const todayStr = todayIso || new Date().toISOString().split('T')[0];
+    if (activePlan) {
+      const targetMission = activePlan.missions.find((m) => m.id === id);
+      if (targetMission) {
+        void handleToggleIntegratedMission(id, targetMission.status !== 'COMPLETED');
+        return;
+      }
+    }
+
+    const todayStr = todayIso || seoulDate(new Date());
     updateActiveCourse((prev) => {
       const updatedPlan = prev.plan.map((t) =>
         t.id === id ? { ...t, completed: !t.completed } : t
@@ -491,9 +861,7 @@ export default function StudyLoopPage() {
       let nextLastDate = prev.lastStudiedDate;
 
       if (justCompletedAny && prev.lastStudiedDate !== todayStr) {
-        const yesterday = new Date();
-        yesterday.setDate(yesterday.getDate() - 1);
-        const yStr = yesterday.toISOString().split('T')[0];
+        const yStr = seoulDate(new Date(Date.now() - 86_400_000));
         nextStreak = prev.lastStudiedDate === yStr ? prev.streak + 1 : Math.max(1, prev.streak + 1);
         nextLastDate = todayStr;
       }
@@ -1077,75 +1445,188 @@ export default function StudyLoopPage() {
           </StudyCard>
         )}
 
-        {/* STEP 2: 실행계획 수립 */}
+        {/* STEP 2: 다중 과목 통합 실행계획 수립 */}
         {step === 2 && (
-          <StudyCard className="space-y-4 max-md:p-4">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div>
-                <h2 className="text-base font-extrabold text-slate-900">STEP 2. 시험 로드맵 및 일일 할당량 수립</h2>
-                <p className="text-xs text-slate-500">
-                  확정된 단원 가중치와 잔여 기간(D-{daysLeft})을 기반으로 일자별 강도를 배분합니다.
-                </p>
-              </div>
-              <ChunkyButton
-                type="button"
-                variant="primary"
-                size="md"
-                onClick={handleGeneratePlan}
-                disabled={!!loading}
-              >
-                AI 맞춤형 로드맵 생성
-              </ChunkyButton>
-            </div>
-
-            {activeCourse.plan.length > 0 && (
-              <div className="space-y-2.5">
-                <div className="flex items-center justify-between gap-2 max-md:flex-col max-md:items-stretch">
-                  <span className="text-xs font-bold text-slate-600">
-                    [사용자 검토] 개인 일정에 맞게 강도를 수정한 뒤 승인하세요.
-                  </span>
-                  <ChunkyButton
-                    type="button"
-                    variant="secondary"
-                    size="sm"
-                    onClick={() => setStep(3)}
-                  >
-                    로드맵 승인 → 3단계 학습 시작
-                  </ChunkyButton>
-                </div>
-
-                {activeCourse.plan.map((task) => (
-                  <StudyCard
-                    key={task.id}
-                    className="flex flex-wrap items-center justify-between gap-2 p-3.5 text-sm"
-                  >
-                    <div className="min-w-0 flex-1">
-                      <span className="mr-2 rounded-lg bg-[#F0FAFF] px-2 py-0.5 text-xs font-extrabold text-[#1899D6]">
-                        {task.dateLabel}
-                      </span>
-                      <span className="font-bold text-slate-900">{task.unitTitle}</span>
-                      <MathText
-                        content={task.mission}
-                        className="mt-1 text-xs text-slate-600 [&_p]:mb-0"
-                      />
-                    </div>
-                    <div className="flex items-center gap-2 text-xs">
-                      <span className="font-semibold text-slate-500">{task.estimatedMinutes}분</span>
-                      <select
-                        value={task.intensity}
-                        onChange={(e) => updateTaskIntensity(task.id, e.target.value as Intensity)}
-                        className="rounded-lg border-2 border-slate-200 bg-white px-2 py-1 font-semibold"
-                      >
-                        <option value="집중">집중</option>
-                        <option value="보통">보통</option>
-                        <option value="복습">복습</option>
-                      </select>
-                    </div>
-                  </StudyCard>
-                ))}
+          <div className="space-y-4">
+            {(plannerNotice || projectionResult.error) && (
+              <div className="rounded-2xl border-2 border-[#FFD8A8] bg-[#FFF4E6] px-4 py-3 text-xs font-bold text-[#D97706]">
+                ⚠️ {plannerNotice || projectionResult.error}
               </div>
             )}
-          </StudyCard>
+
+            {!hasSavedSettings && (
+              <div className="rounded-2xl border-2 border-[#BEE8FF] bg-[#F0FAFF] px-4 py-3 text-xs font-bold text-[#1899D6]">
+                💡 아직 저장된 공통 가용시간 설정이 없습니다. 아래에서 전체 과목이 공유할 하루
+                학습 시간과 개인 일정을 설정한 뒤 통합 초안을 계산해 보세요.
+              </div>
+            )}
+
+            <DailyBudgetSettingsCard
+              dailyBaseMinutes={dailyBaseMinutes}
+              onDailyBaseMinutesChange={setDailyBaseMinutes}
+              days={plannerDays}
+              onDaysChange={setPlannerDays}
+              exams={syncedExams}
+              onExamsChange={setCustomExams}
+              courses={courseMetas}
+              defaultStartDate={todayIso || undefined}
+              disabled={planActionBusy}
+              onSubmit={() => void handleCalculateIntegratedDraft()}
+              submitLabel={
+                planActionBusy
+                  ? '통합 학습계획 계산 중...'
+                  : '다중 과목 통합 학습계획 초안 계산'
+              }
+            />
+
+            {excludedUnitKeys.length > 0 && (
+              <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border-2 border-[#FFD8A8] bg-[#FFF9F0] px-4 py-3 text-xs">
+                <span className="font-bold text-[#D97706]">
+                  범위 축소 대안으로 {excludedUnitKeys.length}개 단원이 초안에서 제외되어 있습니다.
+                </span>
+                <ChunkyButton
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  disabled={planActionBusy}
+                  onClick={() =>
+                    void handleCalculateIntegratedDraft({ excludedOverride: [] })
+                  }
+                >
+                  제외 단원 모두 복원 후 재계산
+                </ChunkyButton>
+              </div>
+            )}
+
+            {planDraft && (
+              <PlanDraftReviewCard
+                draft={planDraft}
+                courses={courseMetas}
+                units={unitMetas}
+                strategy={plannerStrategy}
+                onApprove={(draft) => void handleApproveIntegratedPlan(draft)}
+                onReject={handleRejectIntegratedDraft}
+                onSelectAlternative={handleApplyShortageAlternative}
+                onOpenDiff={activePlan ? () => setDiffModalOpen(true) : undefined}
+                isSubmitting={planActionBusy}
+              />
+            )}
+
+            {/* 현재 과목 활성 일정 및 기존 단일 과목 AI 로드맵 하위 호환 */}
+            <StudyCard className="space-y-4 max-md:p-4">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <h2 className="text-base font-extrabold text-slate-900">
+                      {activePlan
+                        ? `현재 과목 활성 일정 (통합 v${activePlan.version})`
+                        : '현재 과목 시험 로드맵 (단일 과목 AI 보조)'}
+                    </h2>
+                    {activePlan && (
+                      <span className="rounded-xl border border-[#A5E870] bg-[#D7FFB8] px-2 py-0.5 text-[11px] font-extrabold text-[#3B8702]">
+                        승인 완료
+                      </span>
+                    )}
+                  </div>
+                  <p className="text-xs text-slate-500">
+                    {activePlan
+                      ? `승인된 통합 계획에서 '${activeCourse.subject || '현재 과목'}'에 배정된 일정입니다. (원본 완료 이력 자동 보존)`
+                      : `통합 계획 승인 전에도 현재 과목(D-${daysLeft}) 단독 AI 로드맵을 참고용으로 생성할 수 있습니다.`}
+                  </p>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  {activePlan ? (
+                    <ChunkyButton
+                      type="button"
+                      variant="secondary"
+                      size="sm"
+                      onClick={() => setStep(3)}
+                    >
+                      3단계 학습 시작 →
+                    </ChunkyButton>
+                  ) : (
+                    <ChunkyButton
+                      type="button"
+                      variant="outline"
+                      size="sm"
+                      onClick={handleGeneratePlan}
+                      disabled={!!loading}
+                    >
+                      단일 과목 AI 로드맵 생성
+                    </ChunkyButton>
+                  )}
+                </div>
+              </div>
+
+              {displayedCourseTasks.length > 0 && (
+                <div className="space-y-2.5">
+                  {!activePlan && (
+                    <div className="flex items-center justify-between gap-2 max-md:flex-col max-md:items-stretch">
+                      <span className="text-xs font-bold text-slate-600">
+                        [단일 과목 참고 로드맵] 강도를 조정한 뒤 3단계로 이동하세요.
+                      </span>
+                      <ChunkyButton
+                        type="button"
+                        variant="secondary"
+                        size="sm"
+                        onClick={() => setStep(3)}
+                      >
+                        로드맵 승인 → 3단계 학습 시작
+                      </ChunkyButton>
+                    </div>
+                  )}
+
+                  {displayedCourseTasks.map((task) => (
+                    <StudyCard
+                      key={task.id}
+                      className={`flex flex-wrap items-center justify-between gap-2 p-3.5 text-sm ${
+                        task.completed ? 'border-[#A5E870] bg-[#F3FFE8]' : ''
+                      }`}
+                    >
+                      <div className="min-w-0 flex-1">
+                        <span className="mr-2 rounded-lg bg-[#F0FAFF] px-2 py-0.5 text-xs font-extrabold text-[#1899D6]">
+                          {task.dateLabel}
+                        </span>
+                        <span className="font-bold text-slate-900">{task.unitTitle}</span>
+                        {task.completed && (
+                          <span className="ml-2 rounded-lg bg-[#D7FFB8] px-1.5 py-0.5 text-[10px] font-extrabold text-[#3B8702]">
+                            완료
+                          </span>
+                        )}
+                        <MathText
+                          content={task.mission}
+                          className="mt-1 text-xs text-slate-600 [&_p]:mb-0"
+                        />
+                      </div>
+                      <div className="flex items-center gap-2 text-xs">
+                        <span className="font-semibold text-slate-500">
+                          {task.estimatedMinutes}분
+                        </span>
+                        {activePlan ? (
+                          <span className="rounded-lg bg-slate-100 px-2 py-1 font-bold text-slate-700">
+                            {task.intensity}
+                          </span>
+                        ) : (
+                          <select
+                            value={task.intensity}
+                            onChange={(e) =>
+                              updateTaskIntensity(task.id, e.target.value as Intensity)
+                            }
+                            className="rounded-lg border-2 border-slate-200 bg-white px-2 py-1 font-semibold"
+                          >
+                            <option value="집중">집중</option>
+                            <option value="보통">보통</option>
+                            <option value="복습">복습</option>
+                          </select>
+                        )}
+                      </div>
+                    </StudyCard>
+                  ))}
+                </div>
+              )}
+            </StudyCard>
+          </div>
         )}
 
         {/* STEP 3: 다단계 실행 (일일 미션/리마인드 + 스캐폴딩 튜터 + 적응형 퀴즈) */}
@@ -1155,9 +1636,19 @@ export default function StudyLoopPage() {
             <StudyCard className="max-md:p-4">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div>
-                  <h2 className="text-base font-extrabold text-slate-900">① 오늘의 일일 미션 & 이탈 방지 리마인드</h2>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    <h2 className="text-base font-extrabold text-slate-900">
+                      ① 오늘의 일일 미션 & 이탈 방지 리마인드
+                    </h2>
+                    {activePlan && (
+                      <span className="rounded-lg border border-[#BEE8FF] bg-[#F0FAFF] px-2 py-0.5 text-[11px] font-extrabold text-[#1899D6]">
+                        통합 v{activePlan.version}
+                      </span>
+                    )}
+                  </div>
                   <p className="text-xs text-slate-500">
-                    일일 할당량을 달성하면 연속 학습 일수(Streak)가 누적됩니다.
+                    일일 할당량을 달성하면 연속 학습 일수(Streak)가 누적되며, 통합 계획 미션은
+                    완료 시각과 함께 자동 저장됩니다.
                   </p>
                 </div>
                 <ChunkyButton
@@ -1170,50 +1661,148 @@ export default function StudyLoopPage() {
                 </ChunkyButton>
               </div>
 
+              {activePlan && (
+                <div className="mt-3 flex flex-wrap items-center gap-1.5">
+                  <ChunkyButton
+                    type="button"
+                    variant={todayViewScope === 'course' ? 'secondary' : 'outline'}
+                    size="sm"
+                    onClick={() => setTodayViewScope('course')}
+                  >
+                    현재 과목 ({todayTasks.length}건)
+                  </ChunkyButton>
+                  <ChunkyButton
+                    type="button"
+                    variant={todayViewScope === 'all' ? 'secondary' : 'outline'}
+                    size="sm"
+                    onClick={() => setTodayViewScope('all')}
+                  >
+                    전체 과목 통합 ({todayAllMissions.length}건)
+                  </ChunkyButton>
+                </div>
+              )}
+
               <div className="mt-3">
                 <StudyProgressBar
-                  current={todayCompletedCount}
-                  total={todayTasks.length}
+                  current={
+                    activePlan && todayViewScope === 'all'
+                      ? todayAllMissions.filter((m) => m.status === 'COMPLETED').length
+                      : todayCompletedCount
+                  }
+                  total={
+                    activePlan && todayViewScope === 'all'
+                      ? todayAllMissions.length
+                      : todayTasks.length
+                  }
                   streak={activeCourse.streak}
-                  label="오늘 미션"
+                  label={
+                    activePlan && todayViewScope === 'all' ? '전체 오늘 미션' : '오늘 미션'
+                  }
                 />
               </div>
 
               <div className="mt-3 space-y-2">
-                {todayTasks.length === 0 ? (
+                {activePlan && todayViewScope === 'all' ? (
+                  todayAllMissions.length === 0 ? (
+                    <p className="text-xs text-slate-500">
+                      오늘({todayIso}) 전체 과목에 배정된 미션이 없습니다. 2단계에서 통합 계획을
+                      확인해 주세요.
+                    </p>
+                  ) : (
+                    todayAllMissions.map((mission) => {
+                      const isCompleted = mission.status === 'COMPLETED';
+                      const isBusy = !!busyMissionIds[mission.id];
+                      const courseName =
+                        courseMetas.find((c) => c.id === mission.courseId)?.title ??
+                        mission.courseId;
+                      return (
+                        <label
+                          key={mission.id}
+                          className={`flex items-center justify-between rounded-2xl border-2 border-b-4 p-3 transition max-md:flex-wrap max-md:gap-2 ${
+                            isBusy ? 'cursor-wait opacity-70' : 'cursor-pointer'
+                          } ${
+                            isCompleted
+                              ? 'border-[#A5E870] bg-[#F3FFE8]'
+                              : 'border-slate-200 bg-white hover:border-[#1CB0F6] hover:bg-[#F0FAFF]'
+                          }`}
+                        >
+                          <div className="flex min-w-0 flex-1 items-center gap-3">
+                            <input
+                              type="checkbox"
+                              checked={isCompleted}
+                              disabled={isBusy}
+                              onChange={() =>
+                                void handleToggleIntegratedMission(mission.id, !isCompleted)
+                              }
+                              className="size-4 shrink-0 accent-[#58CC02] max-md:size-5"
+                            />
+                            <div
+                              className={`min-w-0 flex-1 ${
+                                isCompleted ? 'line-through opacity-60' : ''
+                              }`}
+                            >
+                              <p className="text-xs font-extrabold text-[#1899D6]">
+                                {courseName}
+                              </p>
+                              <MathText
+                                content={mission.mission}
+                                className="text-sm font-bold text-slate-900 [&_p]:mb-0"
+                              />
+                            </div>
+                          </div>
+                          <span className="shrink-0 rounded-xl bg-slate-100 px-2.5 py-1 text-xs font-bold text-slate-600 max-md:ml-8">
+                            {isBusy ? '저장 중...' : `${mission.estimatedMinutes}분`}
+                          </span>
+                        </label>
+                      );
+                    })
+                  )
+                ) : todayTasks.length === 0 ? (
                   <p className="text-xs text-slate-500">
-                    배정된 오늘 미션이 없습니다. 2단계에서 로드맵을 생성해 주세요.
+                    배정된 오늘 미션이 없습니다. 2단계에서 통합 학습계획을 수립·승인해 주세요.
                   </p>
                 ) : (
-                  todayTasks.map((task) => (
-                    <label
-                      key={task.id}
-                      className={`flex cursor-pointer items-center justify-between rounded-2xl border-2 border-b-4 p-3 transition max-md:flex-wrap max-md:gap-2 ${
-                        task.completed
-                          ? 'border-[#A5E870] bg-[#F3FFE8]'
-                          : 'border-slate-200 bg-white hover:border-[#1CB0F6] hover:bg-[#F0FAFF]'
-                      }`}
-                    >
-                      <div className="flex min-w-0 flex-1 items-center gap-3">
-                        <input
-                          type="checkbox"
-                          checked={task.completed}
-                          onChange={() => toggleTaskComplete(task.id)}
-                          className="size-4 shrink-0 accent-[#58CC02] max-md:size-5"
-                        />
-                        <div className={`min-w-0 flex-1 ${task.completed ? 'line-through opacity-60' : ''}`}>
-                          <p className="text-sm font-bold text-slate-900">{task.unitTitle}</p>
-                          <MathText
-                            content={task.mission}
-                            className="text-xs text-slate-600 [&_p]:mb-0"
+                  todayTasks.map((task) => {
+                    const isBusy = !!busyMissionIds[task.id];
+                    return (
+                      <label
+                        key={task.id}
+                        className={`flex items-center justify-between rounded-2xl border-2 border-b-4 p-3 transition max-md:flex-wrap max-md:gap-2 ${
+                          isBusy ? 'cursor-wait opacity-70' : 'cursor-pointer'
+                        } ${
+                          task.completed
+                            ? 'border-[#A5E870] bg-[#F3FFE8]'
+                            : 'border-slate-200 bg-white hover:border-[#1CB0F6] hover:bg-[#F0FAFF]'
+                        }`}
+                      >
+                        <div className="flex min-w-0 flex-1 items-center gap-3">
+                          <input
+                            type="checkbox"
+                            checked={task.completed}
+                            disabled={isBusy}
+                            onChange={() => toggleTaskComplete(task.id)}
+                            className="size-4 shrink-0 accent-[#58CC02] max-md:size-5"
                           />
+                          <div
+                            className={`min-w-0 flex-1 ${
+                              task.completed ? 'line-through opacity-60' : ''
+                            }`}
+                          >
+                            <p className="text-sm font-bold text-slate-900">{task.unitTitle}</p>
+                            <MathText
+                              content={task.mission}
+                              className="text-xs text-slate-600 [&_p]:mb-0"
+                            />
+                          </div>
                         </div>
-                      </div>
-                      <span className="shrink-0 rounded-xl bg-slate-100 px-2.5 py-1 text-xs font-bold text-slate-600 max-md:ml-8">
-                        {task.intensity} · {task.estimatedMinutes}분
-                      </span>
-                    </label>
-                  ))
+                        <span className="shrink-0 rounded-xl bg-slate-100 px-2.5 py-1 text-xs font-bold text-slate-600 max-md:ml-8">
+                          {isBusy
+                            ? '저장 중...'
+                            : `${task.intensity} · ${task.estimatedMinutes}분`}
+                        </span>
+                      </label>
+                    );
+                  })
                 )}
               </div>
 
@@ -1482,7 +2071,7 @@ export default function StudyLoopPage() {
 
             <StudyProgressBar
               current={totalCompletedCount}
-              total={activeCourse.plan.length}
+              total={displayedCourseTasks.length}
               streak={activeCourse.streak}
               label="전체 미션"
             />
@@ -1491,8 +2080,8 @@ export default function StudyLoopPage() {
               <StudyCard className="bg-slate-50 p-3.5">
                 <p className="text-xs font-semibold text-slate-500">미션 이행률</p>
                 <p className="mt-0.5 text-xl font-extrabold text-[#46A302]">
-                  {activeCourse.plan.length > 0
-                    ? Math.round((totalCompletedCount / activeCourse.plan.length) * 100)
+                  {displayedCourseTasks.length > 0
+                    ? Math.round((totalCompletedCount / displayedCourseTasks.length) * 100)
                     : 0}
                   %
                 </p>
@@ -1600,32 +2189,89 @@ export default function StudyLoopPage() {
           </StudyCard>
         )}
 
-        {/* STEP 5: 피드백 및 개선 (동적 재계획) */}
+        {/* STEP 5: 피드백 및 개선 (다중 과목 통합 동적 재계획) */}
         {step === 5 && (
-          <StudyCard className="space-y-4 max-md:p-4">
-            <div>
-              <h2 className="text-base font-extrabold text-slate-900">STEP 5. 피드백 반영 및 잔여 일정 동적 재조정</h2>
-              <p className="text-xs text-slate-500">
-                미완료 미션({activeCourse.plan.filter((t) => !t.completed).length}건)과 숙달도 70%
-                미만 단원({weakUnits.length}개)을 반영해 잔여 일정을 재설계합니다.
-              </p>
-            </div>
+          <div className="space-y-4">
+            <StudyCard className="space-y-4 max-md:p-4">
+              <div>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <h2 className="text-base font-extrabold text-slate-900">
+                    STEP 5. 피드백 반영 및 잔여 일정 동적 재조정
+                  </h2>
+                  {activePlan && (
+                    <span className="rounded-xl border border-[#BEE8FF] bg-[#F0FAFF] px-2.5 py-0.5 text-[11px] font-extrabold text-[#1899D6]">
+                      현재 활성 v{activePlan.version}
+                    </span>
+                  )}
+                </div>
+                <p className="mt-0.5 text-xs text-slate-500">
+                  미완료 미션({displayedCourseTasks.filter((t) => !t.completed).length}건)과 숙달도
+                  70% 미만 단원({weakUnits.length}개)을 반영해 전체 과목 잔여 일정을 재설계하며,
+                  완료된 미션 이력은 100% 보존됩니다.
+                </p>
+              </div>
 
-            <ChunkyButton
-              type="button"
-              variant="primary"
-              size="md"
-              onClick={handleReplan}
-              disabled={!!loading}
-            >
-              AI 동적 재계획(Dynamic Re-planning) 실행
-            </ChunkyButton>
+              <div className="flex flex-wrap gap-2 max-md:flex-col">
+                <ChunkyButton
+                  type="button"
+                  variant="primary"
+                  size="md"
+                  onClick={() => void handleCalculateIntegratedDraft({ isReplan: true })}
+                  disabled={planActionBusy}
+                >
+                  {planActionBusy
+                    ? '통합 재계획 계산 중...'
+                    : '다중 과목 동적 재계획 계산 (완료 이력 보존)'}
+                </ChunkyButton>
+                <ChunkyButton
+                  type="button"
+                  variant="outline"
+                  size="md"
+                  onClick={handleReplan}
+                  disabled={!!loading}
+                >
+                  AI 재계획 사유·보조 제안 받기
+                </ChunkyButton>
+              </div>
+            </StudyCard>
 
-            {proposedPlan && (
+            {planDraft && activePlan && (
+              <ReplanDiffModal
+                mode="card"
+                beforeMissions={activePlan.missions}
+                afterMissions={planDraft.missions}
+                baseVersion={planDraft.baseVersion}
+                nextVersion={activePlan.version + 1}
+                replanReason={replanSummary || undefined}
+                courses={courseMetas}
+                units={unitMetas}
+                onApprove={() => void handleApproveIntegratedPlan(planDraft)}
+                onReject={handleRejectIntegratedDraft}
+                isSubmitting={planActionBusy}
+              />
+            )}
+
+            {planDraft && (
+              <PlanDraftReviewCard
+                draft={planDraft}
+                courses={courseMetas}
+                units={unitMetas}
+                aiExplanation={replanSummary || undefined}
+                strategy={plannerStrategy}
+                onApprove={(draft) => void handleApproveIntegratedPlan(draft)}
+                onReject={handleRejectIntegratedDraft}
+                onSelectAlternative={handleApplyShortageAlternative}
+                onOpenDiff={activePlan ? () => setDiffModalOpen(true) : undefined}
+                isSubmitting={planActionBusy}
+                approveLabel="재계획 초안 승인 및 전체 과목 반영"
+              />
+            )}
+
+            {proposedPlan && !planDraft && (
               <StudyCard className="space-y-3 border-[#BEE8FF] bg-[#F0FAFF] p-4">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <h3 className="text-sm font-extrabold text-[#1899D6]">
-                    [사용자 승인 대기] AI 재조정 로드맵 제안
+                    [단일 과목 참고] AI 재조정 로드맵 제안
                   </h3>
                   <ChunkyButton
                     type="button"
@@ -1633,7 +2279,7 @@ export default function StudyLoopPage() {
                     size="sm"
                     onClick={handleApproveReplan}
                   >
-                    수정 일정 승인 및 학습 사이클 반영 →
+                    단일 과목 일정 반영 →
                   </ChunkyButton>
                 </div>
                 <MathText
@@ -1657,11 +2303,29 @@ export default function StudyLoopPage() {
                 </div>
               </StudyCard>
             )}
-          </StudyCard>
+          </div>
         )}
       </main>
 
       <MobileBottomNav activeStep={step} onStepChange={setStep} />
+
+      {activePlan && planDraft && (
+        <ReplanDiffModal
+          mode="modal"
+          open={diffModalOpen}
+          beforeMissions={activePlan.missions}
+          afterMissions={planDraft.missions}
+          baseVersion={planDraft.baseVersion}
+          nextVersion={activePlan.version + 1}
+          replanReason={replanSummary || undefined}
+          courses={courseMetas}
+          units={unitMetas}
+          onClose={() => setDiffModalOpen(false)}
+          onApprove={() => void handleApproveIntegratedPlan(planDraft)}
+          onReject={handleRejectIntegratedDraft}
+          isSubmitting={planActionBusy}
+        />
+      )}
 
       <QuizFeedbackBar
         status={showQuizFeedbackBar ? (isQuizCorrect ? 'correct' : 'wrong') : null}

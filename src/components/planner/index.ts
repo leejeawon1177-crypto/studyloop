@@ -25,3 +25,10 @@ export {
   type PlannerStrategy,
   type PlannerUnitMeta,
 } from './plannerUiTypes';
+export {
+  addDaysToLocalDate,
+  buildPlannerMetadata,
+  buildPlanningDays,
+  isValidLocalDate,
+  syncExamsWithCourses,
+} from './plannerHelpers';
