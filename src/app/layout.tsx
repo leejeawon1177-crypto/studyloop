@@ -19,13 +19,13 @@ export const viewport: Viewport = {
   userScalable: false,
   interactiveWidget: "resizes-content",
   viewportFit: "cover",
-  themeColor: "#4f46e5",
+  themeColor: "#1d4ed8",
 };
 
 export default function RootLayout({ children }: LayoutProps<"/">) {
   return (
     <html lang="ko" className="h-full antialiased max-md:scroll-pb-[calc(5rem+env(safe-area-inset-bottom))]">
-      <body className="flex min-h-full flex-col bg-white pt-[env(safe-area-inset-top)] pr-[env(safe-area-inset-right)] pl-[env(safe-area-inset-left)]">
+      <body className="flex min-h-full flex-col bg-[#f7f8fa] text-[#111827] pt-[env(safe-area-inset-top)] pr-[env(safe-area-inset-right)] pl-[env(safe-area-inset-left)]">
         <InstallPrompt />
         {children}
       </body>
