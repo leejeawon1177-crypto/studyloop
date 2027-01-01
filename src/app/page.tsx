@@ -5,6 +5,12 @@ import type { User } from '@supabase/supabase-js';
 import AuthModal from '@/components/AuthModal';
 import MathText from '@/components/MathText';
 import MobileBottomNav from '@/components/MobileBottomNav';
+import WorkspaceSidebar, {
+  getViewMeta,
+  mobileStepToView,
+  viewToMobileStep,
+  type WorkspaceViewId,
+} from '@/components/WorkspaceSidebar';
 import {
   buildPlannerMetadata,
   buildPlanningDays,
@@ -16,6 +22,15 @@ import {
   type PlanAlternative,
   type PlannerStrategy,
 } from '@/components/planner';
+import {
+  CourseManagerView,
+  ExamScheduleView,
+  MainDashboardView,
+  NotificationPrivacyView,
+  OnboardingGuideView,
+  PdfDocumentViewer,
+  StudyHistoryView,
+} from '@/components/workspace';
 import ChunkyButton from '@/components/ui/ChunkyButton';
 import QuizFeedbackBar from '@/components/ui/QuizFeedbackBar';
 import StudyCard from '@/components/ui/StudyCard';
@@ -61,12 +76,13 @@ export default function StudyLoopPage() {
   const [courses, setCourses] = useState<AgentState[]>([]);
   const [activeCourseId, setActiveCourseId] = useState<string>('');
   const [hydrated, setHydrated] = useState(false);
-  const [step, setStep] = useState<1 | 2 | 3 | 4 | 5>(1);
+  const [activeView, setActiveView] = useState<WorkspaceViewId>('dashboard');
+  const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
-  // 하단 탭과 본문 버튼으로 이동할 때 새 단계의 시작 부분을 보여 줍니다.
+  // 하단 탭과 사이드바 메뉴로 이동할 때 모바일에서는 상단으로 스크롤합니다.
   useEffect(() => {
     if (window.matchMedia('(width < 48rem)').matches) window.scrollTo(0, 0);
-  }, [step]);
+  }, [activeView]);
 
   // Supabase 인증 및 저장 상태
   const [user, setUser] = useState<User | null>(null);
@@ -74,13 +90,20 @@ export default function StudyLoopPage() {
   const [saveStatus, setSaveStatus] = useState<SaveStatus>('idle');
   const [dirtyVersion, setDirtyVersion] = useState(0);
 
-  // PDF base64는 용량 초과 방지를 위해 메모리에만 보관
+  // PDF base64 및 브라우저 미리보기 Object URL은 용량 초과 방지를 위해 메모리에만 보관
   const [pdfBase64, setPdfBase64] = useState<string>('');
+  const [pdfObjectUrl, setPdfObjectUrl] = useState<string>('');
   const [loading, setLoading] = useState<string>('');
   const [errorMsg, setErrorMsg] = useState<string>('');
   const [statusMsg, setStatusMsg] = useState<string>('');
 
-  // Step 3 튜터 / 퀴즈용 로컬 상태
+  useEffect(() => {
+    return () => {
+      if (pdfObjectUrl) URL.revokeObjectURL(pdfObjectUrl);
+    };
+  }, [pdfObjectUrl]);
+
+  // 튜터 / 퀴즈용 로컬 상태
   const [tutorInput, setTutorInput] = useState('');
   const [selectedUnitId, setSelectedUnitId] = useState('');
   const [quizLevel, setQuizLevel] = useState<1 | 2 | 3>(1);
@@ -88,7 +111,7 @@ export default function StudyLoopPage() {
   const [selectedOption, setSelectedOption] = useState<number | null>(null);
   const [quizSubmitted, setQuizSubmitted] = useState(false);
 
-  // Step 5 재계획 제안 미리보기 (기존 단일 과목 하위 호환용)
+  // 재계획 제안 미리보기 (기존 단일 과목 하위 호환용)
   const [proposedPlan, setProposedPlan] = useState<DailyTask[] | null>(null);
   const [replanSummary, setReplanSummary] = useState('');
   const [todayIso, setTodayIso] = useState('');
@@ -106,7 +129,7 @@ export default function StudyLoopPage() {
   const [diffModalOpen, setDiffModalOpen] = useState<boolean>(false);
   const [planActionBusy, setPlanActionBusy] = useState<boolean>(false);
   const [busyMissionIds, setBusyMissionIds] = useState<Record<string, boolean>>({});
-  const [todayViewScope, setTodayViewScope] = useState<'course' | 'all'>('course');
+  const [todayViewScope, setTodayViewScope] = useState<'course' | 'all'>('all');
 
   const lastLoadedUserKeyRef = useRef<string>('__INIT__');
   const loadRequestSeqRef = useRef<number>(0);
@@ -375,6 +398,7 @@ export default function StudyLoopPage() {
     const found = courses.find((c) => c.id === nextId);
     setSelectedUnitId(found?.units[0]?.id || '');
     setPdfBase64('');
+    setPdfObjectUrl('');
     setCurrentQuiz(null);
     setSelectedOption(null);
     setQuizSubmitted(false);
@@ -385,36 +409,41 @@ export default function StudyLoopPage() {
   };
 
   // + 새 과목 추가
-  const handleAddCourse = async () => {
-    const nextCourse = createEmptyCourse(`새 전공 과목 ${courses.length + 1}`);
+  const handleAddCourse = async (initialSubject?: string) => {
+    const nextCourse = createEmptyCourse(
+      initialSubject?.trim() || `새 전공 과목 ${courses.length + 1}`
+    );
     const nextCourses = [nextCourse, ...courses];
     setCourses(nextCourses);
     setActiveCourseId(nextCourse.id);
     setSelectedUnitId('');
     setPdfBase64('');
+    setPdfObjectUrl('');
     setCurrentQuiz(null);
     setProposedPlan(null);
-    setStep(1);
     setSaveStatus('saving');
 
     try {
       await saveCourse(nextCourse, user?.id ?? null, nextCourses);
       setSaveStatus('saved');
-      setStatusMsg('새 과목이 추가되었습니다. 과목명과 자료를 입력해 주세요.');
+      setStatusMsg(`'${nextCourse.subject}' 과목이 추가되었습니다.`);
     } catch (e) {
       setSaveStatus('error');
       setErrorMsg(e instanceof Error ? e.message : '과목 생성 저장 실패');
     }
   };
 
-  // 현재 과목 삭제
-  const handleDeleteCurrentCourse = async () => {
-    if (!activeCourse) return;
-    if (!window.confirm(`'${activeCourse.subject || '현재 과목'}'을(를) 삭제하시겠습니까?`)) {
+  // 특정 과목 삭제 (기본값: 현재 활성 과목)
+  const handleDeleteCourse = async (targetCourseId?: string) => {
+    const target = targetCourseId
+      ? courses.find((c) => c.id === targetCourseId)
+      : activeCourse;
+    if (!target) return;
+    if (!window.confirm(`'${target.subject || '선택한 과목'}'을(를) 삭제하시겠습니까?`)) {
       return;
     }
 
-    const remaining = courses.filter((c) => c.id !== activeCourse.id);
+    const remaining = courses.filter((c) => c.id !== target.id);
     let nextCourses = remaining;
     let createdFallback: AgentState | null = null;
 
@@ -424,15 +453,18 @@ export default function StudyLoopPage() {
     }
 
     setCourses(nextCourses);
-    setActiveCourseId(nextCourses[0].id);
-    setSelectedUnitId(nextCourses[0].units[0]?.id || '');
-    setPdfBase64('');
-    setCurrentQuiz(null);
-    setProposedPlan(null);
+    if (activeCourse?.id === target.id) {
+      setActiveCourseId(nextCourses[0].id);
+      setSelectedUnitId(nextCourses[0].units[0]?.id || '');
+      setPdfBase64('');
+      setPdfObjectUrl('');
+      setCurrentQuiz(null);
+      setProposedPlan(null);
+    }
     setSaveStatus('saving');
 
     try {
-      await deleteCourse(activeCourse.id, user?.id ?? null, nextCourses);
+      await deleteCourse(target.id, user?.id ?? null, nextCourses);
       if (createdFallback && user) {
         await saveCourse(createdFallback, user.id);
       }
@@ -442,6 +474,15 @@ export default function StudyLoopPage() {
       setSaveStatus('error');
       setErrorMsg(e instanceof Error ? e.message : '과목 삭제 중 오류가 발생했습니다.');
     }
+  };
+
+  // 과목별 시험일 직접 수정 (시험 일정 · 범위 화면용)
+  const handleUpdateCourseExamDate = (courseId: string, examDate: string) => {
+    lastEditedCourseIdRef.current = courseId;
+    setCourses((prev) =>
+      prev.map((c) => (c.id === courseId ? { ...c, examDate } : c))
+    );
+    setDirtyVersion((v) => v + 1);
   };
 
   // 현재 과목 내용만 초기화
@@ -465,9 +506,10 @@ export default function StudyLoopPage() {
       hintCount: 0,
     }));
     setPdfBase64('');
+    setPdfObjectUrl('');
     setCurrentQuiz(null);
     setProposedPlan(null);
-    setStep(1);
+    setActiveView('materials');
     setStatusMsg('현재 과목이 초기화되었습니다.');
   };
 
@@ -501,26 +543,41 @@ export default function StudyLoopPage() {
     }
   };
 
-  // PDF 업로드 핸들러 (Vercel 4.5MB 제한 고려해 3.5MB 제한)
+  // PDF 업로드 핸들러 (원문 열람은 최대 25MB 무료 지원, 기존 인라인 AI 분석은 3.5MB 이하 지원)
   const handleFileUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
-    if (file.type !== 'application/pdf') {
+    if (file.type !== 'application/pdf' && !file.name.toLowerCase().endsWith('.pdf')) {
       setErrorMsg('PDF 파일만 업로드할 수 있습니다. 일반 텍스트는 아래 입력창에 붙여넣어 주세요.');
       return;
     }
-    if (file.size > 3.5 * 1024 * 1024) {
-      setErrorMsg('PDF 크기는 3.5MB 이하만 지원합니다. 핵심 페이지만 분할하거나 텍스트를 붙여넣어 주세요.');
+    if (file.size > 25 * 1024 * 1024) {
+      setErrorMsg('PDF 크기는 최대 25MB까지 열람할 수 있습니다.');
       return;
     }
+
+    const nextObjectUrl = URL.createObjectURL(file);
+    setPdfObjectUrl(nextObjectUrl);
+    updateActiveCourse((prev) => ({ ...prev, materialFileName: file.name }));
+
+    if (file.size > 3.5 * 1024 * 1024) {
+      setPdfBase64('');
+      setErrorMsg('');
+      setStatusMsg(
+        `PDF 파일(${file.name})을 'PDF 원문 열람'에서 바로 볼 수 있습니다. 3.5MB 초과 파일은 핵심 텍스트를 붙여넣어 단원을 구성해 주세요.`
+      );
+      return;
+    }
+
     const reader = new FileReader();
     reader.onload = () => {
       const result = String(reader.result || '');
       const base64 = result.includes(',') ? result.split(',')[1] : result;
       setPdfBase64(base64);
-      updateActiveCourse((prev) => ({ ...prev, materialFileName: file.name }));
       setErrorMsg('');
-      setStatusMsg(`PDF 파일(${file.name})이 메모리에 로드되었습니다. 아래 분석 버튼을 누르면 핵심 요약이 자동 저장됩니다.`);
+      setStatusMsg(
+        `PDF 파일(${file.name})이 로드되었습니다. 'PDF 원문 열람'에서 바로 보거나 아래 AI 단원 구조화를 실행할 수 있습니다.`
+      );
     };
     reader.readAsDataURL(file);
   };
@@ -696,10 +753,11 @@ export default function StudyLoopPage() {
 
   // 시간 부족 시 대안 3종 적용
   const handleApplyShortageAlternative = (alternative: PlanAlternative) => {
+    const isReplanView = activeView === 'replan';
     if (alternative.kind === 'HIGH_PRIORITY_FOCUS') {
       void handleCalculateIntegratedDraft({
         strategyOverride: 'HIGH_PRIORITY_FOCUS',
-        isReplan: step === 5,
+        isReplan: isReplanView,
       });
       return;
     }
@@ -708,7 +766,7 @@ export default function StudyLoopPage() {
       const nextBase = Math.min(1440, dailyBaseMinutes + alternative.extraMinutesPerDay);
       void handleCalculateIntegratedDraft({
         dailyBaseOverride: nextBase,
-        isReplan: step === 5,
+        isReplan: isReplanView,
       });
       return;
     }
@@ -722,7 +780,7 @@ export default function StudyLoopPage() {
       );
       void handleCalculateIntegratedDraft({
         excludedOverride: nextExcluded,
-        isReplan: step === 5,
+        isReplan: isReplanView,
       });
     }
   };
@@ -744,7 +802,7 @@ export default function StudyLoopPage() {
       setStatusMsg(
         `통합 학습계획 v${approved.version}이 승인되어 전체 과목 일정에 반영되었습니다.`
       );
-      setStep(3);
+      setActiveView('dashboard');
     } catch (e) {
       const message =
         e instanceof Error ? e.message : '학습계획 승인 저장 중 오류가 발생했습니다.';
@@ -1057,18 +1115,18 @@ export default function StudyLoopPage() {
     }
   };
 
-  // STEP 5 사용자 승인 → STEP 2~3으로 순환 반영
+  // STEP 5 사용자 승인 → 대시보드로 순환 반영
   const handleApproveReplan = () => {
     if (!proposedPlan) return;
     updateActiveCourse((prev) => ({ ...prev, plan: proposedPlan }));
     setProposedPlan(null);
     setStatusMsg('재조정된 로드맵이 승인되어 실행 단계에 반영되었습니다.');
-    setStep(3);
+    setActiveView('dashboard');
   };
 
   if (!hydrated || !activeCourse) {
     return (
-      <div className="flex min-h-screen items-center justify-center bg-slate-50 text-sm text-slate-500">
+      <div className="flex min-h-screen items-center justify-center bg-[#f7f8fa] text-sm font-medium text-slate-500">
         StudyLoop 학습 데이터를 불러오는 중...
       </div>
     );
@@ -1080,7 +1138,7 @@ export default function StudyLoopPage() {
       : saveStatus === 'error'
         ? '저장 오류'
         : user
-          ? '클라우드 저장됨'
+          ? '클라우드 동기화'
           : '게스트 로컬 저장';
 
   const saveBadgeClass =
@@ -1092,75 +1150,72 @@ export default function StudyLoopPage() {
           ? 'bg-emerald-50 text-emerald-700 border-emerald-200'
           : 'bg-slate-100 text-slate-600 border-slate-200';
 
-  const showQuizFeedbackBar = step === 3 && currentQuiz !== null && quizSubmitted;
+  const showQuizFeedbackBar = activeView === 'quiz' && currentQuiz !== null && quizSubmitted;
   const isQuizCorrect = currentQuiz !== null && selectedOption === currentQuiz.answerIndex;
+  const currentViewMeta = getViewMeta(activeView);
+
+  const totalUnitsAllCourses = courses.reduce((sum, c) => sum + c.units.length, 0);
+  const completedMissionsAllCourses = activePlan
+    ? activePlan.missions.filter((m) => m.status === 'COMPLETED').length
+    : totalCompletedCount + todayCompletedCount - todayCompletedCount;
+
+  const sidebarBadges: Partial<Record<WorkspaceViewId, string | number>> = {
+    courses: courses.length,
+    ...(weakUnits.length > 0 ? { mastery: weakUnits.length } : {}),
+    ...(planDraft ? { replan: '초안' } : {}),
+  };
 
   return (
-    <div className="min-h-screen bg-slate-50 text-slate-900">
+    <div className="flex min-h-screen bg-[#f7f8fa] text-[#111827]">
       <AuthModal
         open={authModalOpen}
         onClose={() => setAuthModalOpen(false)}
         onSuccess={() => setStatusMsg('계정이 동기화되었습니다.')}
       />
 
-      {/* 상단 대시보드 헤더 */}
-      <header className="top-0 z-10 border-b-2 border-slate-200 bg-white/95 backdrop-blur md:sticky">
-        <div className="mx-auto max-w-5xl space-y-2.5 px-3 py-3 md:px-4">
-          {/* 1줄: 브랜드 + 인증/동기화 컨트롤 */}
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div>
-              <h1 className="text-lg font-extrabold tracking-tight text-slate-900 max-md:flex max-md:items-center max-md:gap-2 max-[360px]:text-base">
-                <span aria-hidden="true" className="size-8 rounded-[10px] bg-[url(/icons/icon-180.png)] bg-cover max-[360px]:size-6 md:hidden" />
-                StudyLoop{' '}
-                <span className="hidden text-xs font-extrabold text-[#1CB0F6] md:inline">Agentic AI Tutor</span>
-              </h1>
-              <p className="hidden text-xs text-slate-500 md:block">
-                정답 차단 스캐폴딩 · 성과 연동 동적 시험 관리 에이전트
-              </p>
+      {/* 좌측 4그룹 13개 기능 사이드바 (데스크톱 고정 / 모바일 z-50 드로어) */}
+      <WorkspaceSidebar
+        activeView={activeView}
+        onSelectView={setActiveView}
+        mobileOpen={mobileMenuOpen}
+        onCloseMobile={() => setMobileMenuOpen(false)}
+        badges={sidebarBadges}
+        activeCourseTitle={activeCourse.subject.trim() || '제목 없는 과목'}
+        activePlanVersion={activePlan?.version ?? null}
+      />
+
+      {/* 우측 메인 콘텐츠 셸 */}
+      <div className="flex min-w-0 flex-1 flex-col">
+        {/* 간결한 상단 컨텍스트 바 */}
+        <header className="sticky top-0 z-20 border-b border-slate-200/90 bg-white/95 backdrop-blur">
+          <div className="mx-auto flex max-w-5xl flex-wrap items-center justify-between gap-3 px-4 py-3 md:px-6">
+            <div className="flex min-w-0 items-center gap-2.5">
+              <button
+                type="button"
+                aria-label="전체 메뉴 열기"
+                onClick={() => setMobileMenuOpen(true)}
+                className="flex size-10 shrink-0 items-center justify-center rounded-lg border border-slate-200 bg-white text-slate-700 hover:bg-slate-50 md:hidden"
+              >
+                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round">
+                  <path d="M4 7h16M4 12h16M4 17h16" />
+                </svg>
+              </button>
+              <div className="min-w-0">
+                <h1 className="truncate text-base font-extrabold tracking-tight text-slate-900 md:text-lg">
+                  {currentViewMeta.label}
+                </h1>
+                <p className="hidden truncate text-xs text-slate-500 sm:block">
+                  {currentViewMeta.description}
+                </p>
+              </div>
             </div>
 
-            <div className="flex flex-wrap items-center gap-2 text-xs">
-              <span className={`rounded-full border px-2.5 py-1 font-semibold ${saveBadgeClass}`}>
-                {saveBadgeText}
-              </span>
-
-              {user ? (
-                <div className="flex min-w-0 items-center gap-1.5">
-                  <span className="max-w-[160px] truncate rounded-full bg-indigo-50 px-2.5 py-1 font-semibold text-indigo-700 max-md:max-w-28">
-                    {user.email}
-                  </span>
-                  <ChunkyButton
-                    type="button"
-                    variant="outline"
-                    size="sm"
-                    onClick={handleLogout}
-                    className="max-md:min-h-11"
-                  >
-                    로그아웃
-                  </ChunkyButton>
-                </div>
-              ) : (
-                <ChunkyButton
-                  type="button"
-                  variant="secondary"
-                  size="sm"
-                  onClick={() => setAuthModalOpen(true)}
-                  className="max-md:min-h-11"
-                >
-                  로그인<span className="max-md:sr-only"> / 클라우드 동기화</span>
-                </ChunkyButton>
-              )}
-            </div>
-          </div>
-
-          {/* 2줄: 다중 과목 스위처 + 핵심 지표 */}
-          <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 pt-2">
-            <div className="flex items-center gap-1.5 text-xs max-md:w-full md:flex-wrap">
+            <div className="flex flex-wrap items-center gap-2 text-xs max-md:w-full max-md:justify-between">
               <select
                 value={activeCourse.id}
                 onChange={(e) => handleSelectCourse(e.target.value)}
                 aria-label="과목 선택"
-                className="min-w-0 rounded-xl border-2 border-slate-200 bg-white px-2.5 py-1.5 font-semibold text-slate-800 max-md:h-11 max-md:flex-1 max-md:truncate max-md:text-sm md:max-w-[220px]"
+                className="min-w-0 rounded-lg border border-slate-200 bg-slate-50 px-2.5 py-1.5 font-semibold text-slate-800 focus:border-[#1D4ED8] focus:bg-white focus:outline-none max-md:h-10 max-md:flex-1 max-md:truncate md:max-w-[200px]"
               >
                 {courses.map((c) => (
                   <option key={c.id} value={c.id}>
@@ -1168,1147 +1223,1020 @@ export default function StudyLoopPage() {
                   </option>
                 ))}
               </select>
-              <ChunkyButton
-                type="button"
-                variant="secondary"
-                size="sm"
-                onClick={handleAddCourse}
-                className="shrink-0 max-md:min-h-11"
-              >
-                + 새 과목
-              </ChunkyButton>
-              <ChunkyButton
-                type="button"
-                variant="outline"
-                size="sm"
-                onClick={handleDeleteCurrentCourse}
-                className="shrink-0 text-slate-500 hover:border-rose-200 hover:bg-rose-50 hover:text-rose-600 max-md:min-h-11 max-md:px-3"
-              >
-                삭제
-              </ChunkyButton>
-            </div>
 
-            <div className="flex flex-wrap items-center gap-1.5 text-xs font-extrabold max-md:w-full max-md:[&>span]:px-2">
-              <span className="rounded-xl border-2 border-slate-200 bg-slate-50 px-2.5 py-1 text-slate-700">
-                D-{daysLeft}
+              <span className="hidden rounded-md bg-slate-100 px-2 py-1 font-bold text-slate-700 tabular-nums lg:inline-block">
+                D-{daysLeft} · 숙달도 {avgMastery}%
               </span>
-              <span className="rounded-xl border-2 border-[#FFD8A8] bg-[#FFF4E6] px-2.5 py-1 text-[#FF9600]">
-                🔥 연속 {activeCourse.streak}일
-              </span>
-              <span className="rounded-xl border-2 border-[#BEE8FF] bg-[#F0FAFF] px-2.5 py-1 text-[#1899D6]">
-                숙달도 {avgMastery}%
-              </span>
-              <ChunkyButton
-                type="button"
-                variant="ghost"
-                size="sm"
-                onClick={handleResetCurrentCourse}
-                className="px-2 py-1 text-slate-500 max-md:ml-auto max-md:min-h-9"
+
+              <span
+                className={`hidden rounded-md border px-2 py-1 font-semibold sm:inline-block ${saveBadgeClass}`}
               >
-                과목 초기화
-              </ChunkyButton>
-            </div>
-          </div>
-        </div>
+                {saveBadgeText}
+              </span>
 
-        {/* 5단계 워크플로우 탭 (데스크톱 전용 — 모바일은 하단 MobileBottomNav 사용) */}
-        <nav className="mx-auto hidden max-w-5xl gap-1.5 overflow-x-auto px-4 pb-2.5 md:flex">
-          {[
-            { id: 1, label: '1. 목표 설정' },
-            { id: 2, label: '2. 계획 수립' },
-            { id: 3, label: '3. 다단계 실행' },
-            { id: 4, label: '4. 결과 점검' },
-            { id: 5, label: '5. 피드백·재계획' },
-          ].map((item) => (
-            <ChunkyButton
-              key={item.id}
-              type="button"
-              variant={step === item.id ? 'primary' : 'outline'}
-              size="sm"
-              onClick={() => setStep(item.id as 1 | 2 | 3 | 4 | 5)}
-              className="whitespace-nowrap"
-            >
-              {item.label}
-            </ChunkyButton>
-          ))}
-        </nav>
-      </header>
-
-      <main
-        className={`mx-auto max-w-5xl space-y-4 px-4 py-6 wrap-anywhere
-          max-md:px-3 max-md:pt-4
-          ${
-            showQuizFeedbackBar
-              ? 'pb-48 max-md:pb-[calc(16rem+env(safe-area-inset-bottom))]'
-              : 'max-md:pb-[calc(5rem+env(safe-area-inset-bottom))]'
-          }
-          max-md:[&_button]:min-h-11 max-md:[&_select]:min-h-11
-          max-md:[&_input:not([type=checkbox])]:min-h-11 max-md:[&_input]:min-w-0
-          max-md:[&_textarea]:text-base`}
-      >
-        {/* 상태/에러 배너 */}
-        {loading && (
-          <div className="rounded-2xl border-2 border-[#BEE8FF] bg-[#F0FAFF] px-4 py-3 text-sm font-bold text-[#1899D6]">
-            ⏳ {loading}
-          </div>
-        )}
-        {errorMsg && (
-          <div className="rounded-2xl border-2 border-[#FFB2B2] bg-[#FFDFE0] px-4 py-3 text-sm font-bold text-[#EA2B2B]">
-            ⚠️ {errorMsg}
-          </div>
-        )}
-        {statusMsg && (
-          <div className="rounded-2xl border-2 border-[#A5E870] bg-[#D7FFB8] px-4 py-3 text-sm font-bold text-[#3B8702]">
-            ✅ {statusMsg}
-          </div>
-        )}
-
-        {/* STEP 1: 목표 설정 */}
-        {step === 1 && (
-          <StudyCard className="space-y-4 max-md:p-4">
-            <div>
-              <h2 className="text-base font-extrabold text-slate-900">STEP 1. 목표 설정 및 전공 자료 분석</h2>
-              <p className="text-xs text-slate-500">
-                업로드한 자료는 본인 계정 내에서만 근거 검색에 활용되며, AI가 추출한 단원은 사용자가 직접 검토·확정합니다.
-              </p>
-            </div>
-
-            <div className="grid gap-4 md:grid-cols-3">
-              <div>
-                <label className="mb-1 block text-xs font-bold text-slate-700">과목명</label>
-                <input
-                  value={activeCourse.subject}
-                  onChange={(e) =>
-                    updateActiveCourse((prev) => ({ ...prev, subject: e.target.value }))
-                  }
-                  placeholder="예: 재료열역학 2"
-                  className="w-full rounded-xl border-2 border-slate-200 px-3 py-2 text-sm focus:border-[#1CB0F6] focus:outline-none"
-                />
-              </div>
-              <div>
-                <label className="mb-1 block text-xs font-bold text-slate-700">
-                  시험 일자 (D-Day)
-                </label>
-                <input
-                  type="date"
-                  value={activeCourse.examDate}
-                  onChange={(e) =>
-                    updateActiveCourse((prev) => ({ ...prev, examDate: e.target.value }))
-                  }
-                  className="w-full rounded-xl border-2 border-slate-200 px-3 py-2 text-sm focus:border-[#1CB0F6] focus:outline-none"
-                />
-              </div>
-              <div>
-                <label className="mb-1 block text-xs font-bold text-slate-700">
-                  일일 가용 시간 (시간)
-                </label>
-                <input
-                  type="number"
-                  min={0.5}
-                  max={12}
-                  step={0.5}
-                  value={activeCourse.dailyHours}
-                  onChange={(e) =>
-                    updateActiveCourse((prev) => ({ ...prev, dailyHours: Number(e.target.value) }))
-                  }
-                  className="w-full rounded-xl border-2 border-slate-200 px-3 py-2 text-sm focus:border-[#1CB0F6] focus:outline-none"
-                />
-              </div>
-            </div>
-
-            <div>
-              <label className="mb-1 block text-xs font-bold text-slate-700">
-                교수 출제 경향 및 시험 범위 메모
-              </label>
-              <input
-                value={activeCourse.examTrend}
-                onChange={(e) =>
-                  updateActiveCourse((prev) => ({ ...prev, examTrend: e.target.value }))
-                }
-                placeholder="예: 유도 증명 40%, 상평형도 해석 및 계산 60%, 강의노트 예제 변형 다수"
-                className="w-full rounded-xl border-2 border-slate-200 px-3 py-2 text-sm focus:border-[#1CB0F6] focus:outline-none"
-              />
-            </div>
-
-            <div className="grid gap-4 md:grid-cols-2">
-              <div className="rounded-2xl border-2 border-dashed border-slate-300 bg-slate-50 p-4">
-                <label className="mb-2 block text-xs font-bold text-slate-700">
-                  강의자료 PDF 업로드 (3.5MB 이하)
-                </label>
-                <input
-                  type="file"
-                  accept="application/pdf"
-                  onChange={handleFileUpload}
-                  className="block w-full text-xs text-slate-600"
-                />
-                {activeCourse.materialFileName && (
-                  <p className="mt-2 text-xs font-semibold text-[#1899D6]">
-                    로드된 파일: {activeCourse.materialFileName}{' '}
-                    {pdfBase64
-                      ? '(원본 활성)'
-                      : activeCourse.materialText.trim()
-                        ? '(핵심요약 텍스트 저장됨)'
-                        : '(새로고침됨 - 재업로드 필요)'}
-                  </p>
-                )}
-              </div>
-
-              <div>
-                <label className="mb-1 block text-xs font-bold text-slate-700">
-                  또는 강의노트·시험범위 텍스트 직접 붙여넣기
-                </label>
-                <textarea
-                  rows={4}
-                  value={activeCourse.materialText}
-                  onChange={(e) =>
-                    updateActiveCourse((prev) => ({ ...prev, materialText: e.target.value }))
-                  }
-                  placeholder="PDF 대신 텍스트 요약본, 목차, 핵심 개념 정리본을 붙여넣어도 됩니다."
-                  className="w-full rounded-xl border-2 border-slate-200 px-3 py-2 text-sm focus:border-[#1CB0F6] focus:outline-none"
-                />
-              </div>
-            </div>
-
-            <ChunkyButton
-              type="button"
-              variant="primary"
-              size="md"
-              onClick={handleAnalyzeGoal}
-              disabled={!!loading}
-            >
-              AI 자료 분석 및 단원 구조화 실행
-            </ChunkyButton>
-
-            {/* 사용자 검토 단계 */}
-            {activeCourse.units.length > 0 && (
-              <div className="mt-4 space-y-3 border-t-2 border-slate-100 pt-4">
-                <div className="flex items-center justify-between gap-2 max-md:flex-col max-md:items-stretch">
-                  <h3 className="text-sm font-extrabold text-slate-800">
-                    [사용자 검토] AI 추출 단원 확인 및 가중치 조정
-                  </h3>
-                  <ChunkyButton
-                    type="button"
-                    variant="secondary"
-                    size="sm"
-                    onClick={() => setStep(2)}
-                  >
-                    검토 확정 → 2단계 계획 수립
-                  </ChunkyButton>
-                </div>
-
-                <div className="grid gap-3 md:grid-cols-2">
-                  {activeCourse.units.map((u) => (
-                    <StudyCard key={u.id} className="p-4 max-md:p-3.5">
-                      <div className="flex items-start justify-between gap-2">
-                        <MathText
-                          content={u.title}
-                          className="text-sm font-extrabold text-slate-900 [&_p]:mb-0"
-                        />
-                        <ChunkyButton
-                          type="button"
-                          variant="ghost"
-                          size="sm"
-                          onClick={() => removeUnit(u.id)}
-                          className="shrink-0 px-2 py-1 text-xs text-rose-500 hover:bg-rose-50 hover:text-rose-600 max-md:min-w-11"
-                        >
-                          제외
-                        </ChunkyButton>
-                      </div>
-                      <div className="mt-2 flex items-center gap-2 text-xs">
-                        <span className="font-semibold text-slate-700">중요도:</span>
-                        <select
-                          value={u.importance}
-                          onChange={(e) => updateUnitImportance(u.id, e.target.value as Level3)}
-                          className="rounded-lg border-2 border-slate-200 bg-white px-2 py-0.5 font-semibold"
-                        >
-                          <option value="상">상</option>
-                          <option value="중">중</option>
-                          <option value="하">하</option>
-                        </select>
-                        <span className="text-slate-500">· 예상 난이도: {u.difficulty}</span>
-                      </div>
-                      <div className="mt-2.5 flex flex-wrap gap-1.5">
-                        {u.keyConcepts.map((c, i) => (
-                          <span
-                            key={i}
-                            className="rounded-lg border border-slate-200 bg-slate-50 px-2 py-0.5 text-[11px] font-medium text-slate-700"
-                          >
-                            <MathText content={c} className="inline [&_p]:mb-0 [&_p]:inline" />
-                          </span>
-                        ))}
-                      </div>
-                    </StudyCard>
-                  ))}
-                </div>
-              </div>
-            )}
-          </StudyCard>
-        )}
-
-        {/* STEP 2: 다중 과목 통합 실행계획 수립 */}
-        {step === 2 && (
-          <div className="space-y-4">
-            {(plannerNotice || projectionResult.error) && (
-              <div className="rounded-2xl border-2 border-[#FFD8A8] bg-[#FFF4E6] px-4 py-3 text-xs font-bold text-[#D97706]">
-                ⚠️ {plannerNotice || projectionResult.error}
-              </div>
-            )}
-
-            {!hasSavedSettings && (
-              <div className="rounded-2xl border-2 border-[#BEE8FF] bg-[#F0FAFF] px-4 py-3 text-xs font-bold text-[#1899D6]">
-                💡 아직 저장된 공통 가용시간 설정이 없습니다. 아래에서 전체 과목이 공유할 하루
-                학습 시간과 개인 일정을 설정한 뒤 통합 초안을 계산해 보세요.
-              </div>
-            )}
-
-            <DailyBudgetSettingsCard
-              dailyBaseMinutes={dailyBaseMinutes}
-              onDailyBaseMinutesChange={setDailyBaseMinutes}
-              days={plannerDays}
-              onDaysChange={setPlannerDays}
-              exams={syncedExams}
-              onExamsChange={setCustomExams}
-              courses={courseMetas}
-              defaultStartDate={todayIso || undefined}
-              disabled={planActionBusy}
-              onSubmit={() => void handleCalculateIntegratedDraft()}
-              submitLabel={
-                planActionBusy
-                  ? '통합 학습계획 계산 중...'
-                  : '다중 과목 통합 학습계획 초안 계산'
-              }
-            />
-
-            {excludedUnitKeys.length > 0 && (
-              <div className="flex flex-wrap items-center justify-between gap-2 rounded-2xl border-2 border-[#FFD8A8] bg-[#FFF9F0] px-4 py-3 text-xs">
-                <span className="font-bold text-[#D97706]">
-                  범위 축소 대안으로 {excludedUnitKeys.length}개 단원이 초안에서 제외되어 있습니다.
-                </span>
-                <ChunkyButton
+              {user ? (
+                <button
                   type="button"
-                  variant="outline"
-                  size="sm"
-                  disabled={planActionBusy}
-                  onClick={() =>
-                    void handleCalculateIntegratedDraft({ excludedOverride: [] })
-                  }
+                  onClick={() => setActiveView('settings')}
+                  className="max-w-[140px] truncate rounded-lg border border-slate-200 bg-white px-2.5 py-1.5 font-semibold text-slate-700 hover:bg-slate-50 max-md:min-h-10"
                 >
-                  제외 단원 모두 복원 후 재계산
-                </ChunkyButton>
-              </div>
-            )}
+                  {user.email}
+                </button>
+              ) : (
+                <button
+                  type="button"
+                  onClick={() => setAuthModalOpen(true)}
+                  className="rounded-lg bg-[#111827] px-3 py-1.5 font-semibold text-white transition hover:bg-slate-800 max-md:min-h-10"
+                >
+                  로그인
+                </button>
+              )}
+            </div>
+          </div>
+        </header>
 
-            {planDraft && (
-              <PlanDraftReviewCard
-                draft={planDraft}
-                courses={courseMetas}
-                units={unitMetas}
-                strategy={plannerStrategy}
-                onApprove={(draft) => void handleApproveIntegratedPlan(draft)}
-                onReject={handleRejectIntegratedDraft}
-                onSelectAlternative={handleApplyShortageAlternative}
-                onOpenDiff={activePlan ? () => setDiffModalOpen(true) : undefined}
-                isSubmitting={planActionBusy}
-              />
-            )}
+        <main
+          className={`mx-auto w-full max-w-5xl flex-1 space-y-5 px-4 py-6 wrap-anywhere md:px-6
+            max-md:px-3 max-md:pt-4
+            ${
+              showQuizFeedbackBar
+                ? 'pb-48 max-md:pb-[calc(16rem+env(safe-area-inset-bottom))]'
+                : 'max-md:pb-[calc(5.5rem+env(safe-area-inset-bottom))]'
+            }
+            max-md:[&_button]:min-h-11 max-md:[&_select]:min-h-11
+            max-md:[&_input:not([type=checkbox])]:min-h-11 max-md:[&_input]:min-w-0
+            max-md:[&_textarea]:text-base`}
+        >
+          {/* 상태/에러 배너 */}
+          {loading && (
+            <div className="rounded-xl border border-[#BFDBFE] bg-[#EEF5FF] px-4 py-3 text-sm font-semibold text-[#1D4ED8]">
+              처리 중: {loading}
+            </div>
+          )}
+          {errorMsg && (
+            <div className="rounded-xl border border-rose-200 bg-rose-50 px-4 py-3 text-sm font-semibold text-rose-700">
+              {errorMsg}
+            </div>
+          )}
+          {statusMsg && (
+            <div className="rounded-xl border border-emerald-200 bg-emerald-50 px-4 py-3 text-sm font-semibold text-emerald-800">
+              {statusMsg}
+            </div>
+          )}
 
-            {/* 현재 과목 활성 일정 및 기존 단일 과목 AI 로드맵 하위 호환 */}
-            <StudyCard className="space-y-4 max-md:p-4">
-              <div className="flex flex-wrap items-center justify-between gap-2">
+          {/* 01. 초기 설정 · 안내 */}
+          {activeView === 'onboarding' && (
+            <OnboardingGuideView
+              courseCount={courses.length}
+              unitCount={totalUnitsAllCourses}
+              hasSavedSettings={hasSavedSettings}
+              activePlanVersion={activePlan?.version ?? null}
+              completedMissionCount={completedMissionsAllCourses}
+              isLoggedIn={!!user}
+              userEmail={user?.email}
+              onNavigate={setActiveView}
+              onOpenAuth={() => setAuthModalOpen(true)}
+            />
+          )}
+
+          {/* 02. 메인 대시보드 */}
+          {activeView === 'dashboard' && (
+            <MainDashboardView
+              courses={courses}
+              activeCourse={activeCourse}
+              todayIso={todayIso}
+              activePlan={activePlan}
+              todayTasks={todayTasks}
+              todayAllMissions={todayAllMissions}
+              todayViewScope={todayViewScope}
+              onChangeTodayViewScope={setTodayViewScope}
+              busyMissionIds={busyMissionIds}
+              onToggleTask={toggleTaskComplete}
+              onToggleIntegratedMission={(id, next) =>
+                void handleToggleIntegratedMission(id, next)
+              }
+              onSelectCourse={handleSelectCourse}
+              onNavigate={setActiveView}
+            />
+          )}
+
+          {/* 03. 과목 관리 */}
+          {activeView === 'courses' && (
+            <CourseManagerView
+              courses={courses}
+              activeCourseId={activeCourse.id}
+              todayIso={todayIso}
+              onSelectCourse={handleSelectCourse}
+              onAddCourse={handleAddCourse}
+              onDeleteCourse={handleDeleteCourse}
+              onResetActiveCourse={handleResetCurrentCourse}
+              onUpdateActiveCourse={updateActiveCourse}
+              onNavigate={setActiveView}
+            />
+          )}
+
+          {/* 04. 강의자료 업로드 & AI 단원 구조화 */}
+          {activeView === 'materials' && (
+            <div className="space-y-5">
+              <section className="space-y-4 rounded-2xl border border-slate-200 bg-white p-6 max-md:p-4">
                 <div>
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <h2 className="text-base font-extrabold text-slate-900">
-                      {activePlan
-                        ? `현재 과목 활성 일정 (통합 v${activePlan.version})`
-                        : '현재 과목 시험 로드맵 (단일 과목 AI 보조)'}
-                    </h2>
-                    {activePlan && (
-                      <span className="rounded-xl border border-[#A5E870] bg-[#D7FFB8] px-2 py-0.5 text-[11px] font-extrabold text-[#3B8702]">
-                        승인 완료
-                      </span>
+                  <h2 className="text-base font-bold text-slate-900">
+                    강의자료 업로드 및 단원 구조화 · {activeCourse.subject.trim() || '제목 없는 과목'}
+                  </h2>
+                  <p className="mt-0.5 text-xs text-slate-500">
+                    PDF 원문 열람은 최대 25MB까지 토큰 비용 없이 바로 가능하며, 텍스트 요약본을
+                    입력해 AI 단원 추출을 실행할 수 있습니다.
+                  </p>
+                </div>
+
+                <div className="grid gap-4 md:grid-cols-2">
+                  <div className="rounded-xl border border-dashed border-slate-300 bg-slate-50/70 p-4">
+                    <label className="mb-2 block text-xs font-bold text-slate-700">
+                      강의자료 PDF 업로드 (열람 25MB / 즉시 분석 3.5MB 이하)
+                    </label>
+                    <input
+                      type="file"
+                      accept="application/pdf"
+                      onChange={handleFileUpload}
+                      className="block w-full text-xs text-slate-600"
+                    />
+                    {activeCourse.materialFileName && (
+                      <div className="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-200 bg-white px-3 py-2 text-xs">
+                        <span className="truncate font-semibold text-slate-800">
+                          {activeCourse.materialFileName}{' '}
+                          <span className="font-normal text-slate-500">
+                            {pdfObjectUrl
+                              ? '(원본 열람 가능)'
+                              : activeCourse.materialText.trim()
+                                ? '(요약 텍스트 저장됨)'
+                                : '(새로고침됨)'}
+                          </span>
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => setActiveView('pdf-viewer')}
+                          className="shrink-0 font-semibold text-[#1D4ED8] hover:underline"
+                        >
+                          원문 열람 →
+                        </button>
+                      </div>
                     )}
                   </div>
-                  <p className="text-xs text-slate-500">
-                    {activePlan
-                      ? `승인된 통합 계획에서 '${activeCourse.subject || '현재 과목'}'에 배정된 일정입니다. (원본 완료 이력 자동 보존)`
-                      : `통합 계획 승인 전에도 현재 과목(D-${daysLeft}) 단독 AI 로드맵을 참고용으로 생성할 수 있습니다.`}
-                  </p>
+
+                  <div>
+                    <label className="mb-1 block text-xs font-bold text-slate-700">
+                      강의노트 · 시험범위 텍스트 직접 붙여넣기
+                    </label>
+                    <textarea
+                      rows={5}
+                      value={activeCourse.materialText}
+                      onChange={(e) =>
+                        updateActiveCourse((prev) => ({ ...prev, materialText: e.target.value }))
+                      }
+                      placeholder="PDF 대신 목차, 핵심 개념 정리본, 시험 범위를 붙여넣어도 됩니다."
+                      className="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm focus:border-[#1D4ED8] focus:outline-none"
+                    />
+                  </div>
                 </div>
 
                 <div className="flex flex-wrap items-center gap-2">
+                  <ChunkyButton
+                    type="button"
+                    variant="primary"
+                    size="md"
+                    onClick={handleAnalyzeGoal}
+                    disabled={!!loading}
+                  >
+                    AI 자료 분석 및 단원 구조화 실행
+                  </ChunkyButton>
+                  <button
+                    type="button"
+                    onClick={() => setActiveView('exams')}
+                    className="rounded-xl border border-slate-200 bg-white px-4 py-2.5 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                  >
+                    시험 일정 · 범위로 이동 →
+                  </button>
+                </div>
+              </section>
+
+              {activeCourse.units.length > 0 && (
+                <section className="space-y-3 rounded-2xl border border-slate-200 bg-white p-6 max-md:p-4">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <h3 className="text-sm font-bold text-slate-900">
+                        추출된 단원 검토 ({activeCourse.units.length}개)
+                      </h3>
+                      <p className="text-xs text-slate-500">
+                        중요도를 조정하거나 불필요한 단원을 제외한 뒤 학습계획을 수립하세요.
+                      </p>
+                    </div>
+                    <ChunkyButton
+                      type="button"
+                      variant="secondary"
+                      size="sm"
+                      onClick={() => setActiveView('planner')}
+                    >
+                      검토 확정 → 학습계획 수립
+                    </ChunkyButton>
+                  </div>
+
+                  <div className="grid gap-3 md:grid-cols-2">
+                    {activeCourse.units.map((u) => (
+                      <div
+                        key={u.id}
+                        className="rounded-xl border border-slate-200 bg-slate-50/50 p-4"
+                      >
+                        <div className="flex items-start justify-between gap-2">
+                          <MathText
+                            content={u.title}
+                            className="text-sm font-bold text-slate-900 [&_p]:mb-0"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => removeUnit(u.id)}
+                            className="shrink-0 text-xs font-semibold text-slate-400 hover:text-rose-600"
+                          >
+                            제외
+                          </button>
+                        </div>
+                        <div className="mt-2 flex items-center gap-2 text-xs">
+                          <span className="font-semibold text-slate-600">중요도</span>
+                          <select
+                            value={u.importance}
+                            onChange={(e) => updateUnitImportance(u.id, e.target.value as Level3)}
+                            className="rounded-lg border border-slate-300 bg-white px-2 py-0.5 font-semibold"
+                          >
+                            <option value="상">상</option>
+                            <option value="중">중</option>
+                            <option value="하">하</option>
+                          </select>
+                          <span className="text-slate-500">· 예상 난이도 {u.difficulty}</span>
+                        </div>
+                        <div className="mt-2.5 flex flex-wrap gap-1.5">
+                          {u.keyConcepts.map((c, i) => (
+                            <span
+                              key={i}
+                              className="rounded-md border border-slate-200 bg-white px-2 py-0.5 text-[11px] font-medium text-slate-600"
+                            >
+                              <MathText content={c} className="inline [&_p]:mb-0 [&_p]:inline" />
+                            </span>
+                          ))}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                </section>
+              )}
+            </div>
+          )}
+
+          {/* 05. PDF 원문 열람 */}
+          {activeView === 'pdf-viewer' && (
+            <PdfDocumentViewer
+              courseTitle={activeCourse.subject.trim() || '제목 없는 과목'}
+              materialFileName={activeCourse.materialFileName}
+              materialText={activeCourse.materialText}
+              pdfObjectUrl={pdfObjectUrl}
+              onUploadPdf={handleFileUpload}
+              onNavigate={setActiveView}
+            />
+          )}
+
+          {/* 06. 시험 일정 · 범위 */}
+          {activeView === 'exams' && (
+            <ExamScheduleView
+              courses={courses}
+              activeCourse={activeCourse}
+              todayIso={todayIso}
+              exams={syncedExams}
+              onExamsChange={setCustomExams}
+              onSelectCourse={handleSelectCourse}
+              onUpdateCourseExamDate={handleUpdateCourseExamDate}
+              onUpdateUnitImportance={updateUnitImportance}
+              onRemoveUnit={removeUnit}
+              onNavigate={setActiveView}
+            />
+          )}
+
+          {/* 07. 학습계획 · 캘린더 */}
+          {activeView === 'planner' && (
+            <div className="space-y-4">
+              {(plannerNotice || projectionResult.error) && (
+                <div className="rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-xs font-semibold text-amber-800">
+                  {plannerNotice || projectionResult.error}
+                </div>
+              )}
+
+              {!hasSavedSettings && (
+                <div className="rounded-xl border border-[#BFDBFE] bg-[#EEF5FF] px-4 py-3 text-xs font-semibold text-[#1D4ED8]">
+                  아직 저장된 공통 가용시간 설정이 없습니다. 아래에서 전체 과목이 공유할 하루 학습
+                  시간과 개인 일정을 설정한 뒤 통합 초안을 계산해 보세요.
+                </div>
+              )}
+
+              <DailyBudgetSettingsCard
+                dailyBaseMinutes={dailyBaseMinutes}
+                onDailyBaseMinutesChange={setDailyBaseMinutes}
+                days={plannerDays}
+                onDaysChange={setPlannerDays}
+                exams={syncedExams}
+                onExamsChange={setCustomExams}
+                courses={courseMetas}
+                defaultStartDate={todayIso || undefined}
+                disabled={planActionBusy}
+                onSubmit={() => void handleCalculateIntegratedDraft()}
+                submitLabel={
+                  planActionBusy
+                    ? '통합 학습계획 계산 중...'
+                    : '다중 과목 통합 학습계획 초안 계산'
+                }
+              />
+
+              {excludedUnitKeys.length > 0 && (
+                <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-xs">
+                  <span className="font-semibold text-amber-800">
+                    범위 축소 대안으로 {excludedUnitKeys.length}개 단원이 초안에서 제외되어 있습니다.
+                  </span>
+                  <button
+                    type="button"
+                    disabled={planActionBusy}
+                    onClick={() =>
+                      void handleCalculateIntegratedDraft({ excludedOverride: [] })
+                    }
+                    className="rounded-lg border border-amber-300 bg-white px-3 py-1.5 font-semibold text-amber-900 hover:bg-amber-100"
+                  >
+                    제외 단원 모두 복원 후 재계산
+                  </button>
+                </div>
+              )}
+
+              {planDraft && (
+                <PlanDraftReviewCard
+                  draft={planDraft}
+                  courses={courseMetas}
+                  units={unitMetas}
+                  strategy={plannerStrategy}
+                  onApprove={(draft) => void handleApproveIntegratedPlan(draft)}
+                  onReject={handleRejectIntegratedDraft}
+                  onSelectAlternative={handleApplyShortageAlternative}
+                  onOpenDiff={activePlan ? () => setDiffModalOpen(true) : undefined}
+                  isSubmitting={planActionBusy}
+                />
+              )}
+
+              <section className="space-y-4 rounded-2xl border border-slate-200 bg-white p-5 max-md:p-4">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <h2 className="text-sm font-bold text-slate-900">
+                        {activePlan
+                          ? `현재 과목 활성 일정 (통합 v${activePlan.version})`
+                          : '현재 과목 시험 로드맵 (단일 과목 AI 보조)'}
+                      </h2>
+                      {activePlan && (
+                        <span className="rounded-md bg-emerald-50 px-2 py-0.5 text-[11px] font-bold text-emerald-700">
+                          승인 완료
+                        </span>
+                      )}
+                    </div>
+                    <p className="mt-0.5 text-xs text-slate-500">
+                      {activePlan
+                        ? `승인된 통합 계획에서 '${activeCourse.subject || '현재 과목'}'에 배정된 일정입니다.`
+                        : `통합 계획 승인 전에도 현재 과목(D-${daysLeft}) 단독 AI 로드맵을 참고용으로 생성할 수 있습니다.`}
+                    </p>
+                  </div>
+
                   {activePlan ? (
                     <ChunkyButton
                       type="button"
                       variant="secondary"
                       size="sm"
-                      onClick={() => setStep(3)}
+                      onClick={() => setActiveView('dashboard')}
                     >
-                      3단계 학습 시작 →
+                      메인 대시보드에서 실행 →
                     </ChunkyButton>
                   ) : (
-                    <ChunkyButton
+                    <button
                       type="button"
-                      variant="outline"
-                      size="sm"
                       onClick={handleGeneratePlan}
                       disabled={!!loading}
+                      className="rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50"
                     >
                       단일 과목 AI 로드맵 생성
-                    </ChunkyButton>
+                    </button>
                   )}
                 </div>
-              </div>
 
-              {displayedCourseTasks.length > 0 && (
-                <div className="space-y-2.5">
-                  {!activePlan && (
-                    <div className="flex items-center justify-between gap-2 max-md:flex-col max-md:items-stretch">
-                      <span className="text-xs font-bold text-slate-600">
-                        [단일 과목 참고 로드맵] 강도를 조정한 뒤 3단계로 이동하세요.
-                      </span>
-                      <ChunkyButton
-                        type="button"
-                        variant="secondary"
-                        size="sm"
-                        onClick={() => setStep(3)}
-                      >
-                        로드맵 승인 → 3단계 학습 시작
-                      </ChunkyButton>
-                    </div>
-                  )}
-
-                  {displayedCourseTasks.map((task) => (
-                    <StudyCard
-                      key={task.id}
-                      className={`flex flex-wrap items-center justify-between gap-2 p-3.5 text-sm ${
-                        task.completed ? 'border-[#A5E870] bg-[#F3FFE8]' : ''
-                      }`}
-                    >
-                      <div className="min-w-0 flex-1">
-                        <span className="mr-2 rounded-lg bg-[#F0FAFF] px-2 py-0.5 text-xs font-extrabold text-[#1899D6]">
-                          {task.dateLabel}
-                        </span>
-                        <span className="font-bold text-slate-900">{task.unitTitle}</span>
-                        {task.completed && (
-                          <span className="ml-2 rounded-lg bg-[#D7FFB8] px-1.5 py-0.5 text-[10px] font-extrabold text-[#3B8702]">
-                            완료
-                          </span>
-                        )}
-                        <MathText
-                          content={task.mission}
-                          className="mt-1 text-xs text-slate-600 [&_p]:mb-0"
-                        />
-                      </div>
-                      <div className="flex items-center gap-2 text-xs">
-                        <span className="font-semibold text-slate-500">
-                          {task.estimatedMinutes}분
-                        </span>
-                        {activePlan ? (
-                          <span className="rounded-lg bg-slate-100 px-2 py-1 font-bold text-slate-700">
-                            {task.intensity}
-                          </span>
-                        ) : (
-                          <select
-                            value={task.intensity}
-                            onChange={(e) =>
-                              updateTaskIntensity(task.id, e.target.value as Intensity)
-                            }
-                            className="rounded-lg border-2 border-slate-200 bg-white px-2 py-1 font-semibold"
-                          >
-                            <option value="집중">집중</option>
-                            <option value="보통">보통</option>
-                            <option value="복습">복습</option>
-                          </select>
-                        )}
-                      </div>
-                    </StudyCard>
-                  ))}
-                </div>
-              )}
-            </StudyCard>
-          </div>
-        )}
-
-        {/* STEP 3: 다단계 실행 (일일 미션/리마인드 + 스캐폴딩 튜터 + 적응형 퀴즈) */}
-        {step === 3 && (
-          <div className="space-y-4">
-            {/* 3-1. 습관 관리 및 리마인드 */}
-            <StudyCard className="max-md:p-4">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div>
-                  <div className="flex flex-wrap items-center gap-1.5">
-                    <h2 className="text-base font-extrabold text-slate-900">
-                      ① 오늘의 일일 미션 & 이탈 방지 리마인드
-                    </h2>
-                    {activePlan && (
-                      <span className="rounded-lg border border-[#BEE8FF] bg-[#F0FAFF] px-2 py-0.5 text-[11px] font-extrabold text-[#1899D6]">
-                        통합 v{activePlan.version}
-                      </span>
-                    )}
-                  </div>
-                  <p className="text-xs text-slate-500">
-                    일일 할당량을 달성하면 연속 학습 일수(Streak)가 누적되며, 통합 계획 미션은
-                    완료 시각과 함께 자동 저장됩니다.
-                  </p>
-                </div>
-                <ChunkyButton
-                  type="button"
-                  variant="outline"
-                  size="sm"
-                  onClick={handleSendReminder}
-                >
-                  🔔 미완료 리마인드 테스트 발송
-                </ChunkyButton>
-              </div>
-
-              {activePlan && (
-                <div className="mt-3 flex flex-wrap items-center gap-1.5">
-                  <ChunkyButton
-                    type="button"
-                    variant={todayViewScope === 'course' ? 'secondary' : 'outline'}
-                    size="sm"
-                    onClick={() => setTodayViewScope('course')}
-                  >
-                    현재 과목 ({todayTasks.length}건)
-                  </ChunkyButton>
-                  <ChunkyButton
-                    type="button"
-                    variant={todayViewScope === 'all' ? 'secondary' : 'outline'}
-                    size="sm"
-                    onClick={() => setTodayViewScope('all')}
-                  >
-                    전체 과목 통합 ({todayAllMissions.length}건)
-                  </ChunkyButton>
-                </div>
-              )}
-
-              <div className="mt-3">
-                <StudyProgressBar
-                  current={
-                    activePlan && todayViewScope === 'all'
-                      ? todayAllMissions.filter((m) => m.status === 'COMPLETED').length
-                      : todayCompletedCount
-                  }
-                  total={
-                    activePlan && todayViewScope === 'all'
-                      ? todayAllMissions.length
-                      : todayTasks.length
-                  }
-                  streak={activeCourse.streak}
-                  label={
-                    activePlan && todayViewScope === 'all' ? '전체 오늘 미션' : '오늘 미션'
-                  }
-                />
-              </div>
-
-              <div className="mt-3 space-y-2">
-                {activePlan && todayViewScope === 'all' ? (
-                  todayAllMissions.length === 0 ? (
-                    <p className="text-xs text-slate-500">
-                      오늘({todayIso}) 전체 과목에 배정된 미션이 없습니다. 2단계에서 통합 계획을
-                      확인해 주세요.
-                    </p>
-                  ) : (
-                    todayAllMissions.map((mission) => {
-                      const isCompleted = mission.status === 'COMPLETED';
-                      const isBusy = !!busyMissionIds[mission.id];
-                      const courseName =
-                        courseMetas.find((c) => c.id === mission.courseId)?.title ??
-                        mission.courseId;
-                      return (
-                        <label
-                          key={mission.id}
-                          className={`flex items-center justify-between rounded-2xl border-2 border-b-4 p-3 transition max-md:flex-wrap max-md:gap-2 ${
-                            isBusy ? 'cursor-wait opacity-70' : 'cursor-pointer'
-                          } ${
-                            isCompleted
-                              ? 'border-[#A5E870] bg-[#F3FFE8]'
-                              : 'border-slate-200 bg-white hover:border-[#1CB0F6] hover:bg-[#F0FAFF]'
-                          }`}
-                        >
-                          <div className="flex min-w-0 flex-1 items-center gap-3">
-                            <input
-                              type="checkbox"
-                              checked={isCompleted}
-                              disabled={isBusy}
-                              onChange={() =>
-                                void handleToggleIntegratedMission(mission.id, !isCompleted)
-                              }
-                              className="size-4 shrink-0 accent-[#58CC02] max-md:size-5"
-                            />
-                            <div
-                              className={`min-w-0 flex-1 ${
-                                isCompleted ? 'line-through opacity-60' : ''
-                              }`}
-                            >
-                              <p className="text-xs font-extrabold text-[#1899D6]">
-                                {courseName}
-                              </p>
-                              <MathText
-                                content={mission.mission}
-                                className="text-sm font-bold text-slate-900 [&_p]:mb-0"
-                              />
-                            </div>
-                          </div>
-                          <span className="shrink-0 rounded-xl bg-slate-100 px-2.5 py-1 text-xs font-bold text-slate-600 max-md:ml-8">
-                            {isBusy ? '저장 중...' : `${mission.estimatedMinutes}분`}
-                          </span>
-                        </label>
-                      );
-                    })
-                  )
-                ) : todayTasks.length === 0 ? (
-                  <p className="text-xs text-slate-500">
-                    배정된 오늘 미션이 없습니다. 2단계에서 통합 학습계획을 수립·승인해 주세요.
-                  </p>
-                ) : (
-                  todayTasks.map((task) => {
-                    const isBusy = !!busyMissionIds[task.id];
-                    return (
-                      <label
+                {displayedCourseTasks.length > 0 && (
+                  <div className="space-y-2">
+                    {displayedCourseTasks.map((task) => (
+                      <div
                         key={task.id}
-                        className={`flex items-center justify-between rounded-2xl border-2 border-b-4 p-3 transition max-md:flex-wrap max-md:gap-2 ${
-                          isBusy ? 'cursor-wait opacity-70' : 'cursor-pointer'
-                        } ${
+                        className={`flex flex-wrap items-center justify-between gap-2 rounded-xl border p-3.5 text-sm ${
                           task.completed
-                            ? 'border-[#A5E870] bg-[#F3FFE8]'
-                            : 'border-slate-200 bg-white hover:border-[#1CB0F6] hover:bg-[#F0FAFF]'
+                            ? 'border-emerald-200 bg-emerald-50/40'
+                            : 'border-slate-200 bg-white'
                         }`}
                       >
-                        <div className="flex min-w-0 flex-1 items-center gap-3">
-                          <input
-                            type="checkbox"
-                            checked={task.completed}
-                            disabled={isBusy}
-                            onChange={() => toggleTaskComplete(task.id)}
-                            className="size-4 shrink-0 accent-[#58CC02] max-md:size-5"
-                          />
-                          <div
-                            className={`min-w-0 flex-1 ${
-                              task.completed ? 'line-through opacity-60' : ''
-                            }`}
-                          >
-                            <p className="text-sm font-bold text-slate-900">{task.unitTitle}</p>
-                            <MathText
-                              content={task.mission}
-                              className="text-xs text-slate-600 [&_p]:mb-0"
-                            />
-                          </div>
-                        </div>
-                        <span className="shrink-0 rounded-xl bg-slate-100 px-2.5 py-1 text-xs font-bold text-slate-600 max-md:ml-8">
-                          {isBusy
-                            ? '저장 중...'
-                            : `${task.intensity} · ${task.estimatedMinutes}분`}
-                        </span>
-                      </label>
-                    );
-                  })
-                )}
-              </div>
-
-              <div className="mt-3 flex flex-wrap items-center gap-2 border-t-2 border-slate-100 pt-3">
-                <input
-                  value={activeCourse.webhookUrl}
-                  onChange={(e) =>
-                    updateActiveCourse((prev) => ({ ...prev, webhookUrl: e.target.value }))
-                  }
-                  placeholder="(선택) Discord Webhook URL 입력 시 메신저로 리마인드 발송"
-                  className="flex-1 rounded-xl border-2 border-slate-200 px-3 py-1.5 text-xs focus:border-[#1CB0F6] focus:outline-none"
-                />
-              </div>
-            </StudyCard>
-
-            {/* 3-2. 정답 제한형 스캐폴딩 튜터 + 3-3. 적응형 퀴즈 */}
-            <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
-              {/* 스캐폴딩 튜터 */}
-              <StudyCard className="flex flex-col max-md:p-4">
-                <h2 className="text-base font-extrabold text-slate-900">② 정답 차단 스캐폴딩 튜터</h2>
-                <p className="mb-3 text-xs text-slate-500">
-                  문제를 질문해도 정답을 바로 주지 않으며, 원문 출처와 응용 방향만 단계적으로 안내합니다.
-                </p>
-
-                <div className="mb-3 h-72 space-y-2.5 overflow-y-auto rounded-2xl border-2 border-slate-100 bg-slate-50 p-3">
-                  {activeCourse.tutorHistory.length === 0 && (
-                    <p className="text-xs text-slate-400">
-                      막히는 전공 문제나 개념을 질문해 보세요. (예: &quot;엔트로피 변화량 계산할 때 가역 경로를 어떻게 잡아야 해?&quot;)
-                    </p>
-                  )}
-                  {activeCourse.tutorHistory.map((m, i) => (
-                    <div
-                      key={i}
-                      className={`rounded-2xl p-3 text-xs ${
-                        m.role === 'user'
-                          ? 'ml-8 bg-[#1CB0F6] font-medium text-white'
-                          : 'mr-4 border-2 border-slate-200 bg-white text-slate-800'
-                      }`}
-                    >
-                      {m.coreConcept && (
-                        <div className="mb-1.5 flex flex-wrap gap-1">
-                          <span className="rounded-lg bg-[#F0FAFF] px-2 py-0.5 text-[11px] font-extrabold text-[#1899D6]">
-                            개념:{' '}
-                            <MathText
-                              content={m.coreConcept}
-                              className="inline [&_p]:mb-0 [&_p]:inline"
-                            />
+                        <div className="min-w-0 flex-1">
+                          <span className="mr-2 rounded-md bg-[#EEF5FF] px-2 py-0.5 text-xs font-bold text-[#1D4ED8]">
+                            {task.dateLabel}
                           </span>
-                          {m.sourceRef && (
-                            <span className="rounded-lg bg-[#F3FFE8] px-2 py-0.5 text-[11px] font-bold text-[#3B8702]">
-                              출처(교차검증): {m.sourceRef}
+                          <span className="font-bold text-slate-900">{task.unitTitle}</span>
+                          {task.completed && (
+                            <span className="ml-2 rounded-md bg-emerald-100 px-1.5 py-0.5 text-[10px] font-bold text-emerald-700">
+                              완료
                             </span>
                           )}
+                          <MathText
+                            content={task.mission}
+                            className="mt-1 text-xs text-slate-600 [&_p]:mb-0"
+                          />
                         </div>
-                      )}
-                      <MathText
-                        content={m.content}
-                        className={
-                          m.role === 'user'
-                            ? 'text-xs text-white [&_code]:bg-white/20 [&_code]:text-white [&_strong]:text-white'
-                            : 'text-xs text-slate-800'
-                        }
-                      />
-                    </div>
-                  ))}
-                </div>
-
-                <div className="mt-auto flex gap-2">
-                  <input
-                    value={tutorInput}
-                    onChange={(e) => setTutorInput(e.target.value)}
-                    onKeyDown={(e) => e.key === 'Enter' && handleAskTutor()}
-                    placeholder="질문 입력 (정답 대신 개념 힌트 제공)"
-                    className="flex-1 rounded-xl border-2 border-slate-200 px-3 py-2 text-xs focus:border-[#1CB0F6] focus:outline-none"
-                  />
-                  <ChunkyButton
-                    type="button"
-                    variant="secondary"
-                    size="sm"
-                    onClick={handleAskTutor}
-                    disabled={!!loading}
-                  >
-                    질문
-                  </ChunkyButton>
-                </div>
-              </StudyCard>
-
-              {/* 적응형 퀴즈 */}
-              <StudyCard className="max-md:p-4">
-                <h2 className="text-base font-extrabold text-slate-900">③ 기초 → 응용 적응형 퀴즈</h2>
-                <p className="mb-3 text-xs text-slate-500">
-                  낮은 난이도부터 개념을 확인하며, 오답 시 자동으로 취약 개념 오답노트에 등록됩니다.
-                </p>
-
-                <div className="mb-3 flex flex-wrap gap-2">
-                  <select
-                    value={selectedUnitId}
-                    onChange={(e) => setSelectedUnitId(e.target.value)}
-                    className="min-w-0 flex-1 truncate rounded-xl border-2 border-slate-200 bg-white px-2.5 py-1.5 text-xs font-semibold max-md:basis-full"
-                  >
-                    {activeCourse.units.map((u) => (
-                      <option key={u.id} value={u.id}>
-                        {u.title} (숙달도 {u.mastery}%)
-                      </option>
-                    ))}
-                  </select>
-                  <select
-                    value={quizLevel}
-                    onChange={(e) => setQuizLevel(Number(e.target.value) as 1 | 2 | 3)}
-                    className="rounded-xl border-2 border-slate-200 bg-white px-2.5 py-1.5 text-xs font-semibold"
-                  >
-                    <option value={1}>Lv.1 기초</option>
-                    <option value={2}>Lv.2 응용</option>
-                    <option value={3}>Lv.3 심화</option>
-                  </select>
-                  <ChunkyButton
-                    type="button"
-                    variant="secondary"
-                    size="sm"
-                    onClick={() => handleGenerateQuiz(quizLevel)}
-                    disabled={!!loading}
-                  >
-                    퀴즈 출제
-                  </ChunkyButton>
-                </div>
-
-                {currentQuiz && (
-                  <div className="space-y-3 rounded-2xl border-2 border-slate-200 bg-slate-50 p-3.5">
-                    <div className="flex flex-wrap items-center justify-between gap-1 text-[11px] font-extrabold text-[#1899D6]">
-                      <span>
-                        Lv.{currentQuiz.level} ·{' '}
-                        <MathText
-                          content={currentQuiz.concept}
-                          className="inline [&_p]:mb-0 [&_p]:inline"
-                        />
-                      </span>
-                      <span className="text-slate-500">근거: {currentQuiz.sourceRef}</span>
-                    </div>
-
-                    <MathText
-                      content={currentQuiz.question}
-                      className="text-sm font-bold text-slate-900"
-                    />
-
-                    <div className="space-y-2">
-                      {currentQuiz.options.map((opt, idx) => {
-                        const isSelected = selectedOption === idx;
-                        const isAnswer = idx === currentQuiz.answerIndex;
-                        const optionStyle = quizSubmitted
-                          ? isAnswer
-                            ? 'border-[#58CC02] bg-[#D7FFB8] font-bold text-[#3B8702]'
-                            : isSelected
-                              ? 'border-[#FF4B4B] bg-[#FFDFE0] text-[#C81E1E]'
-                              : 'border-slate-200 bg-white opacity-75'
-                          : isSelected
-                            ? 'border-[#1CB0F6] bg-[#E5F6FF] font-semibold text-[#1899D6]'
-                            : 'cursor-pointer border-slate-200 bg-white hover:border-[#1CB0F6] hover:bg-[#F0FAFF] active:translate-y-[2px] active:border-b-2';
-
-                        return (
-                          <div
-                            key={idx}
-                            role="button"
-                            tabIndex={quizSubmitted ? -1 : 0}
-                            aria-disabled={quizSubmitted}
-                            aria-pressed={isSelected}
-                            onClick={() => {
-                              if (!quizSubmitted) setSelectedOption(idx);
-                            }}
-                            onKeyDown={(e) => {
-                              if (!quizSubmitted && (e.key === 'Enter' || e.key === ' ')) {
-                                e.preventDefault();
-                                setSelectedOption(idx);
-                              }
-                            }}
-                            className={`flex min-h-11 w-full items-start gap-2.5 rounded-2xl border-2 border-b-4 px-3 py-2.5 text-left text-xs transition select-none ${optionStyle}`}
-                          >
-                            <span
-                              className={`mt-0.5 flex size-5 shrink-0 items-center justify-center rounded-lg border text-[11px] font-extrabold ${
-                                quizSubmitted && isAnswer
-                                  ? 'border-[#58CC02] bg-[#58CC02] text-white'
-                                  : quizSubmitted && isSelected
-                                    ? 'border-[#FF4B4B] bg-[#FF4B4B] text-white'
-                                    : isSelected
-                                      ? 'border-[#1CB0F6] bg-[#1CB0F6] text-white'
-                                      : 'border-slate-200 bg-slate-50 text-slate-500'
-                              }`}
-                            >
-                              {idx + 1}
+                        <div className="flex items-center gap-2 text-xs">
+                          <span className="font-semibold text-slate-500 tabular-nums">
+                            {task.estimatedMinutes}분
+                          </span>
+                          {activePlan ? (
+                            <span className="rounded-md bg-slate-100 px-2 py-1 font-semibold text-slate-700">
+                              {task.intensity}
                             </span>
-                            <MathText
-                              content={opt}
-                              className="min-w-0 flex-1 text-xs [&_p]:mb-0"
-                            />
-                          </div>
-                        );
-                      })}
-                    </div>
-
-                    {!quizSubmitted ? (
-                      <ChunkyButton
-                        type="button"
-                        variant="primary"
-                        size="md"
-                        fullWidth
-                        onClick={handleSubmitQuiz}
-                        disabled={selectedOption === null}
-                      >
-                        정답 제출 및 숙달도 반영
-                      </ChunkyButton>
-                    ) : (
-                      <div className="space-y-2 rounded-2xl border-2 border-slate-200 bg-white p-3 text-xs">
-                        <p
-                          className={`font-extrabold ${
-                            isQuizCorrect ? 'text-[#46A302]' : 'text-[#EA2B2B]'
-                          }`}
-                        >
-                          {isQuizCorrect
-                            ? '✅ 정답입니다! 하단 피드백 바에서 다음 단계에 도전해 보세요.'
-                            : '❌ 오답입니다. 취약 개념 오답노트에 자동 등록되었습니다.'}
-                        </p>
-                        <MathText
-                          content={currentQuiz.explanation}
-                          className="text-xs text-slate-700"
-                        />
-                        <p className="text-[11px] font-semibold text-[#3B8702]">
-                          ※ AI 해설 출처({currentQuiz.sourceRef})를 원문과 교차 확인하세요.
-                        </p>
-                        <div className="flex flex-wrap gap-2 pt-1 max-md:flex-col">
-                          <ChunkyButton
-                            type="button"
-                            variant="outline"
-                            size="sm"
-                            onClick={() => setStep(4)}
-                          >
-                            4단계 결과 점검 보기
-                          </ChunkyButton>
+                          ) : (
+                            <select
+                              value={task.intensity}
+                              onChange={(e) =>
+                                updateTaskIntensity(task.id, e.target.value as Intensity)
+                              }
+                              className="rounded-lg border border-slate-300 bg-white px-2 py-1 font-semibold"
+                            >
+                              <option value="집중">집중</option>
+                              <option value="보통">보통</option>
+                              <option value="복습">복습</option>
+                            </select>
+                          )}
                         </div>
                       </div>
-                    )}
+                    ))}
                   </div>
                 )}
-              </StudyCard>
+              </section>
             </div>
-          </div>
-        )}
+          )}
 
-        {/* STEP 4: 결과 점검 */}
-        {step === 4 && (
-          <StudyCard className="space-y-4 max-md:p-4">
-            <div className="flex flex-wrap items-center justify-between gap-2">
-              <div>
-                <h2 className="text-base font-extrabold text-slate-900">STEP 4. 학습 결과 정량 진단 및 취약 개념 점검</h2>
-                <p className="text-xs text-slate-500">
-                  숙달도 70% 미만 단원은 취약 단원으로 분류되어 5단계 동적 재계획의 우선 대상이 됩니다.
-                </p>
+          {/* 08. AI 스캐폴딩 튜터 (전용 집중 화면) */}
+          {activeView === 'tutor' && (
+            <section className="flex flex-col rounded-2xl border border-slate-200 bg-white p-5 max-md:p-4">
+              <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-3.5">
+                <div>
+                  <h2 className="text-sm font-bold text-slate-900">
+                    정답 차단 스캐폴딩 튜터 · {activeCourse.subject.trim() || '제목 없는 과목'}
+                  </h2>
+                  <p className="mt-0.5 text-xs text-slate-500">
+                    문제를 질문해도 최종 정답을 바로 주지 않으며, 자료 근거와 단계적 유도 질문만
+                    안내합니다.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setActiveView('pdf-viewer')}
+                  className="rounded-lg border border-slate-200 bg-white px-3 py-1.5 text-xs font-semibold text-slate-700 hover:bg-slate-50"
+                >
+                  원문 자료 보기
+                </button>
               </div>
-              <ChunkyButton
-                type="button"
-                variant="primary"
-                size="sm"
-                onClick={() => setStep(5)}
-              >
-                5단계 동적 일정 재조정으로 이동 →
-              </ChunkyButton>
-            </div>
 
-            <StudyProgressBar
-              current={totalCompletedCount}
-              total={displayedCourseTasks.length}
-              streak={activeCourse.streak}
-              label="전체 미션"
-            />
-
-            <div className="grid gap-3 md:grid-cols-3">
-              <StudyCard className="bg-slate-50 p-3.5">
-                <p className="text-xs font-semibold text-slate-500">미션 이행률</p>
-                <p className="mt-0.5 text-xl font-extrabold text-[#46A302]">
-                  {displayedCourseTasks.length > 0
-                    ? Math.round((totalCompletedCount / displayedCourseTasks.length) * 100)
-                    : 0}
-                  %
-                </p>
-              </StudyCard>
-              <StudyCard className="bg-slate-50 p-3.5">
-                <p className="text-xs font-semibold text-slate-500">힌트 요청 횟수</p>
-                <p className="mt-0.5 text-xl font-extrabold text-[#1899D6]">
-                  {activeCourse.hintCount}회
-                </p>
-              </StudyCard>
-              <StudyCard className="bg-slate-50 p-3.5">
-                <p className="text-xs font-semibold text-slate-500">취약 단원 수 (70% 미만)</p>
-                <p className="mt-0.5 text-xl font-extrabold text-[#EA2B2B]">
-                  {weakUnits.length}개
-                </p>
-              </StudyCard>
-            </div>
-
-            <div className="space-y-2.5">
-              <h3 className="text-sm font-extrabold text-slate-800">단원별 숙달도(Mastery) 게이지</h3>
-              {activeCourse.units.map((u) => {
-                const isStrong = u.mastery >= 70;
-                const displayWidth = u.mastery > 0 ? Math.max(8, u.mastery) : 0;
-                return (
-                  <StudyCard key={u.id} className="p-3.5">
-                    <div className="mb-2 flex items-center justify-between text-xs font-bold max-md:flex-wrap max-md:gap-2">
-                      <span className="flex flex-wrap items-center gap-1.5">
-                        <MathText
-                          content={u.title}
-                          className="inline text-slate-900 [&_p]:mb-0 [&_p]:inline"
-                        />
-                        {!isStrong && (
-                          <span className="rounded-lg bg-[#FFDFE0] px-2 py-0.5 text-[10px] font-extrabold text-[#EA2B2B]">
-                            보강 필요
+              <div className="my-4 h-[52vh] min-h-72 space-y-3 overflow-y-auto rounded-xl border border-slate-200/80 bg-[#f7f8fa] p-4">
+                {activeCourse.tutorHistory.length === 0 && (
+                  <p className="text-xs leading-relaxed text-slate-400">
+                    막히는 전공 문제나 개념을 질문해 보세요. (예: &quot;엔트로피 변화량 계산할 때
+                    가역 경로를 어떻게 잡아야 해?&quot;)
+                  </p>
+                )}
+                {activeCourse.tutorHistory.map((m, i) => (
+                  <div
+                    key={i}
+                    className={`rounded-2xl p-3.5 text-xs ${
+                      m.role === 'user'
+                        ? 'ml-10 bg-[#1D4ED8] font-medium text-white'
+                        : 'mr-6 border border-slate-200 bg-white text-slate-800'
+                    }`}
+                  >
+                    {m.coreConcept && (
+                      <div className="mb-2 flex flex-wrap gap-1.5">
+                        <span className="rounded-md bg-[#EEF5FF] px-2 py-0.5 text-[11px] font-bold text-[#1D4ED8]">
+                          개념:{' '}
+                          <MathText
+                            content={m.coreConcept}
+                            className="inline [&_p]:mb-0 [&_p]:inline"
+                          />
+                        </span>
+                        {m.sourceRef && (
+                          <span className="rounded-md bg-emerald-50 px-2 py-0.5 text-[11px] font-semibold text-emerald-700">
+                            출처: {m.sourceRef}
                           </span>
                         )}
-                      </span>
-                      <span className="tabular-nums text-slate-600">
-                        {u.mastery}% ({u.correct}/{u.attempts} 정답)
-                      </span>
-                    </div>
-                    <div className="relative h-4 w-full overflow-hidden rounded-full bg-slate-200">
-                      <div
-                        className={`relative h-full rounded-full transition-all duration-500 ease-out ${
-                          isStrong ? 'bg-[#58CC02]' : 'bg-[#FF4B4B]'
-                        }`}
-                        style={{ width: `${displayWidth}%` }}
-                      >
-                        {displayWidth > 0 && (
-                          <div className="mx-2 mt-1 h-1 rounded-full bg-white/30" />
-                        )}
                       </div>
-                    </div>
-                  </StudyCard>
-                );
-              })}
-            </div>
-
-            <div className="space-y-2.5">
-              <h3 className="text-sm font-extrabold text-slate-800">
-                취약 개념 오답노트 (사용자 검토 및 삭제 가능)
-              </h3>
-              {activeCourse.wrongNotes.length === 0 ? (
-                <p className="text-xs text-slate-400">등록된 오답이 없습니다.</p>
-              ) : (
-                activeCourse.wrongNotes.map((w) => (
-                  <StudyCard
-                    key={w.id}
-                    className="flex items-start justify-between gap-3 border-[#FFB2B2] bg-[#FFF5F5] p-3.5 text-xs max-md:flex-col"
-                  >
-                    <div className="min-w-0 flex-1 space-y-1">
-                      <p className="font-extrabold text-slate-900">
-                        [{w.unitTitle}]{' '}
-                        <MathText
-                          content={w.concept}
-                          className="inline [&_p]:mb-0 [&_p]:inline"
-                        />
-                      </p>
-                      <MathText
-                        content={w.question}
-                        className="text-xs text-slate-700 [&_p]:mb-0"
-                      />
-                      <p className="text-[11px] font-semibold text-[#3B8702]">
-                        출처: {w.sourceRef}
-                      </p>
-                    </div>
-                    <ChunkyButton
-                      type="button"
-                      variant="outline"
-                      size="sm"
-                      onClick={() =>
-                        updateActiveCourse((prev) => ({
-                          ...prev,
-                          wrongNotes: prev.wrongNotes.filter((item) => item.id !== w.id),
-                        }))
+                    )}
+                    <MathText
+                      content={m.content}
+                      className={
+                        m.role === 'user'
+                          ? 'text-xs text-white [&_code]:bg-white/20 [&_code]:text-white [&_strong]:text-white'
+                          : 'text-sm leading-relaxed text-slate-800'
                       }
-                      className="shrink-0 whitespace-nowrap max-md:w-full"
-                    >
-                      검토 완료
-                    </ChunkyButton>
-                  </StudyCard>
-                ))
-              )}
-            </div>
-          </StudyCard>
-        )}
+                    />
+                  </div>
+                ))}
+              </div>
 
-        {/* STEP 5: 피드백 및 개선 (다중 과목 통합 동적 재계획) */}
-        {step === 5 && (
-          <div className="space-y-4">
-            <StudyCard className="space-y-4 max-md:p-4">
+              <div className="mt-auto flex gap-2">
+                <input
+                  value={tutorInput}
+                  onChange={(e) => setTutorInput(e.target.value)}
+                  onKeyDown={(e) => e.key === 'Enter' && handleAskTutor()}
+                  placeholder="질문 입력 (정답 대신 개념 힌트와 유도 질문 제공)"
+                  className="flex-1 rounded-xl border border-slate-300 px-3.5 py-2.5 text-sm focus:border-[#1D4ED8] focus:outline-none"
+                />
+                <ChunkyButton
+                  type="button"
+                  variant="secondary"
+                  size="sm"
+                  onClick={handleAskTutor}
+                  disabled={!!loading}
+                >
+                  질문하기
+                </ChunkyButton>
+              </div>
+            </section>
+          )}
+
+          {/* 09. 적응형 퀴즈 (전용 집중 화면 + 하단 QuizFeedbackBar z-50) */}
+          {activeView === 'quiz' && (
+            <section className="space-y-4 rounded-2xl border border-slate-200 bg-white p-6 max-md:p-4">
               <div>
-                <div className="flex flex-wrap items-center gap-1.5">
-                  <h2 className="text-base font-extrabold text-slate-900">
-                    STEP 5. 피드백 반영 및 잔여 일정 동적 재조정
-                  </h2>
-                  {activePlan && (
-                    <span className="rounded-xl border border-[#BEE8FF] bg-[#F0FAFF] px-2.5 py-0.5 text-[11px] font-extrabold text-[#1899D6]">
-                      현재 활성 v{activePlan.version}
-                    </span>
-                  )}
-                </div>
+                <h2 className="text-sm font-bold text-slate-900">
+                  기초 → 응용 적응형 퀴즈 · {activeCourse.subject.trim() || '제목 없는 과목'}
+                </h2>
                 <p className="mt-0.5 text-xs text-slate-500">
-                  미완료 미션({displayedCourseTasks.filter((t) => !t.completed).length}건)과 숙달도
-                  70% 미만 단원({weakUnits.length}개)을 반영해 전체 과목 잔여 일정을 재설계하며,
-                  완료된 미션 이력은 100% 보존됩니다.
+                  난이도별 문제를 풀면 단원 숙달도가 갱신되며, 오답은 취약 개념 오답노트에 자동
+                  등록됩니다.
                 </p>
               </div>
 
-              <div className="flex flex-wrap gap-2 max-md:flex-col">
-                <ChunkyButton
-                  type="button"
-                  variant="primary"
-                  size="md"
-                  onClick={() => void handleCalculateIntegratedDraft({ isReplan: true })}
-                  disabled={planActionBusy}
+              <div className="flex flex-wrap gap-2">
+                <select
+                  value={selectedUnitId}
+                  onChange={(e) => setSelectedUnitId(e.target.value)}
+                  className="min-w-0 flex-1 truncate rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs font-semibold max-md:basis-full"
                 >
-                  {planActionBusy
-                    ? '통합 재계획 계산 중...'
-                    : '다중 과목 동적 재계획 계산 (완료 이력 보존)'}
-                </ChunkyButton>
+                  {activeCourse.units.map((u) => (
+                    <option key={u.id} value={u.id}>
+                      {u.title} (숙달도 {u.mastery}%)
+                    </option>
+                  ))}
+                </select>
+                <select
+                  value={quizLevel}
+                  onChange={(e) => setQuizLevel(Number(e.target.value) as 1 | 2 | 3)}
+                  className="rounded-xl border border-slate-300 bg-white px-3 py-2 text-xs font-semibold"
+                >
+                  <option value={1}>Lv.1 기초</option>
+                  <option value={2}>Lv.2 응용</option>
+                  <option value={3}>Lv.3 심화</option>
+                </select>
                 <ChunkyButton
                   type="button"
-                  variant="outline"
-                  size="md"
-                  onClick={handleReplan}
+                  variant="secondary"
+                  size="sm"
+                  onClick={() => handleGenerateQuiz(quizLevel)}
                   disabled={!!loading}
                 >
-                  AI 재계획 사유·보조 제안 받기
+                  퀴즈 출제
                 </ChunkyButton>
               </div>
-            </StudyCard>
 
-            {planDraft && activePlan && (
-              <ReplanDiffModal
-                mode="card"
-                beforeMissions={activePlan.missions}
-                afterMissions={planDraft.missions}
-                baseVersion={planDraft.baseVersion}
-                nextVersion={activePlan.version + 1}
-                replanReason={replanSummary || undefined}
-                courses={courseMetas}
-                units={unitMetas}
-                onApprove={() => void handleApproveIntegratedPlan(planDraft)}
-                onReject={handleRejectIntegratedDraft}
-                isSubmitting={planActionBusy}
-              />
-            )}
+              {!currentQuiz ? (
+                <div className="rounded-xl border border-dashed border-slate-200 px-4 py-12 text-center">
+                  <p className="text-sm font-semibold text-slate-700">
+                    단원과 난이도를 선택하고 &apos;퀴즈 출제&apos;를 눌러 시작하세요.
+                  </p>
+                  <p className="mt-1 text-xs text-slate-500">
+                    정답 제출 시 하단 피드백 바와 함께 숙달도 및 오답노트가 자동 업데이트됩니다.
+                  </p>
+                </div>
+              ) : (
+                <div className="space-y-4 rounded-2xl border border-slate-200 bg-[#f7f8fa] p-5 max-md:p-4">
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-xs font-semibold">
+                    <span className="rounded-md bg-[#EEF5FF] px-2.5 py-1 font-bold text-[#1D4ED8]">
+                      Lv.{currentQuiz.level} ·{' '}
+                      <MathText
+                        content={currentQuiz.concept}
+                        className="inline [&_p]:mb-0 [&_p]:inline"
+                      />
+                    </span>
+                    <span className="text-slate-500">근거: {currentQuiz.sourceRef}</span>
+                  </div>
 
-            {planDraft && (
-              <PlanDraftReviewCard
-                draft={planDraft}
-                courses={courseMetas}
-                units={unitMetas}
-                aiExplanation={replanSummary || undefined}
-                strategy={plannerStrategy}
-                onApprove={(draft) => void handleApproveIntegratedPlan(draft)}
-                onReject={handleRejectIntegratedDraft}
-                onSelectAlternative={handleApplyShortageAlternative}
-                onOpenDiff={activePlan ? () => setDiffModalOpen(true) : undefined}
-                isSubmitting={planActionBusy}
-                approveLabel="재계획 초안 승인 및 전체 과목 반영"
-              />
-            )}
+                  <MathText
+                    content={currentQuiz.question}
+                    className="text-base font-bold leading-relaxed text-slate-900"
+                  />
 
-            {proposedPlan && !planDraft && (
-              <StudyCard className="space-y-3 border-[#BEE8FF] bg-[#F0FAFF] p-4">
+                  <div className="space-y-2.5">
+                    {currentQuiz.options.map((opt, idx) => {
+                      const isSelected = selectedOption === idx;
+                      const isAnswer = idx === currentQuiz.answerIndex;
+                      const optionStyle = quizSubmitted
+                        ? isAnswer
+                          ? 'border-[#58CC02] bg-[#D7FFB8] font-bold text-[#3B8702]'
+                          : isSelected
+                            ? 'border-[#FF4B4B] bg-[#FFDFE0] text-[#C81E1E]'
+                            : 'border-slate-200 bg-white opacity-75'
+                        : isSelected
+                          ? 'border-[#1D4ED8] bg-[#EEF5FF] font-semibold text-[#1D4ED8]'
+                          : 'cursor-pointer border-slate-200 bg-white hover:border-[#93C5FD] hover:bg-[#F8FBFF] active:translate-y-[2px] active:border-b-2';
+
+                      return (
+                        <div
+                          key={idx}
+                          role="button"
+                          tabIndex={quizSubmitted ? -1 : 0}
+                          aria-disabled={quizSubmitted}
+                          aria-pressed={isSelected}
+                          onClick={() => {
+                            if (!quizSubmitted) setSelectedOption(idx);
+                          }}
+                          onKeyDown={(e) => {
+                            if (!quizSubmitted && (e.key === 'Enter' || e.key === ' ')) {
+                              e.preventDefault();
+                              setSelectedOption(idx);
+                            }
+                          }}
+                          className={`flex min-h-12 w-full items-start gap-3 rounded-xl border-2 border-b-4 px-3.5 py-3 text-left text-sm transition select-none ${optionStyle}`}
+                        >
+                          <span
+                            className={`mt-0.5 flex size-6 shrink-0 items-center justify-center rounded-md border text-xs font-bold ${
+                              quizSubmitted && isAnswer
+                                ? 'border-[#58CC02] bg-[#58CC02] text-white'
+                                : quizSubmitted && isSelected
+                                  ? 'border-[#FF4B4B] bg-[#FF4B4B] text-white'
+                                  : isSelected
+                                    ? 'border-[#1D4ED8] bg-[#1D4ED8] text-white'
+                                    : 'border-slate-200 bg-slate-50 text-slate-500'
+                            }`}
+                          >
+                            {idx + 1}
+                          </span>
+                          <MathText
+                            content={opt}
+                            className="min-w-0 flex-1 text-sm [&_p]:mb-0"
+                          />
+                        </div>
+                      );
+                    })}
+                  </div>
+
+                  {!quizSubmitted ? (
+                    <ChunkyButton
+                      type="button"
+                      variant="primary"
+                      size="md"
+                      fullWidth
+                      onClick={handleSubmitQuiz}
+                      disabled={selectedOption === null}
+                    >
+                      정답 제출 및 숙달도 반영
+                    </ChunkyButton>
+                  ) : (
+                    <div className="space-y-2 rounded-xl border border-slate-200 bg-white p-4 text-xs">
+                      <p
+                        className={`font-bold ${
+                          isQuizCorrect ? 'text-emerald-700' : 'text-rose-700'
+                        }`}
+                      >
+                        {isQuizCorrect
+                          ? '정답입니다. 하단 피드백 바에서 다음 단계에 도전해 보세요.'
+                          : '오답입니다. 취약 개념 오답노트에 자동 등록되었습니다.'}
+                      </p>
+                      <MathText
+                        content={currentQuiz.explanation}
+                        className="text-sm text-slate-700"
+                      />
+                      <p className="text-[11px] font-semibold text-emerald-700">
+                        AI 해설 출처({currentQuiz.sourceRef})를 원문과 교차 확인하세요.
+                      </p>
+                      <div className="pt-1">
+                        <button
+                          type="button"
+                          onClick={() => setActiveView('mastery')}
+                          className="rounded-lg border border-slate-200 bg-white px-3 py-1.5 font-semibold text-slate-700 hover:bg-slate-50"
+                        >
+                          숙달도 · 취약점 화면 보기 →
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+            </section>
+          )}
+
+          {/* 10. 숙달도 · 취약점 */}
+          {activeView === 'mastery' && (
+            <div className="space-y-5">
+              <section className="space-y-4 rounded-2xl border border-slate-200 bg-white p-6 max-md:p-4">
                 <div className="flex flex-wrap items-center justify-between gap-2">
-                  <h3 className="text-sm font-extrabold text-[#1899D6]">
-                    [단일 과목 참고] AI 재조정 로드맵 제안
-                  </h3>
+                  <div>
+                    <h2 className="text-sm font-bold text-slate-900">
+                      단원별 숙달도 진단 및 취약 개념 점검 · {activeCourse.subject.trim() || '제목 없는 과목'}
+                    </h2>
+                    <p className="mt-0.5 text-xs text-slate-500">
+                      숙달도 70% 미만 단원은 취약 단원으로 분류되어 계획 변경 검토 시 우선 보강
+                      대상이 됩니다.
+                    </p>
+                  </div>
                   <ChunkyButton
                     type="button"
-                    variant="secondary"
+                    variant="primary"
                     size="sm"
-                    onClick={handleApproveReplan}
+                    onClick={() => setActiveView('replan')}
                   >
-                    단일 과목 일정 반영 →
+                    계획 변경 검토로 이동 →
                   </ChunkyButton>
                 </div>
-                <MathText
-                  content={replanSummary}
-                  className="text-xs leading-relaxed text-slate-700"
+
+                <StudyProgressBar
+                  current={totalCompletedCount}
+                  total={displayedCourseTasks.length}
+                  streak={activeCourse.streak}
+                  label="현재 과목 미션"
                 />
-                <div className="space-y-2">
-                  {proposedPlan.map((task) => (
-                    <StudyCard key={task.id} className="p-3 text-xs">
-                      <span className="mr-2 rounded-lg bg-[#F0FAFF] px-2 py-0.5 font-extrabold text-[#1899D6]">
-                        {task.dateLabel}
-                      </span>
-                      <span className="font-bold text-slate-900">{task.unitTitle}</span> (
-                      {task.intensity} · {task.estimatedMinutes}분)
-                      <MathText
-                        content={task.mission}
-                        className="mt-1 text-slate-600 [&_p]:mb-0"
-                      />
-                    </StudyCard>
-                  ))}
+
+                <div className="grid gap-3 md:grid-cols-3">
+                  <div className="rounded-xl border border-slate-200 bg-slate-50 p-3.5">
+                    <p className="text-xs font-medium text-slate-500">미션 이행률</p>
+                    <p className="mt-1 text-xl font-extrabold text-slate-900 tabular-nums">
+                      {displayedCourseTasks.length > 0
+                        ? Math.round((totalCompletedCount / displayedCourseTasks.length) * 100)
+                        : 0}
+                      %
+                    </p>
+                  </div>
+                  <div className="rounded-xl border border-slate-200 bg-slate-50 p-3.5">
+                    <p className="text-xs font-medium text-slate-500">힌트 요청 횟수</p>
+                    <p className="mt-1 text-xl font-extrabold text-[#1D4ED8] tabular-nums">
+                      {activeCourse.hintCount}회
+                    </p>
+                  </div>
+                  <div className="rounded-xl border border-slate-200 bg-slate-50 p-3.5">
+                    <p className="text-xs font-medium text-slate-500">취약 단원 수 (70% 미만)</p>
+                    <p className="mt-1 text-xl font-extrabold text-rose-600 tabular-nums">
+                      {weakUnits.length}개
+                    </p>
+                  </div>
                 </div>
-              </StudyCard>
-            )}
-          </div>
-        )}
-      </main>
 
-      <MobileBottomNav activeStep={step} onStepChange={setStep} />
+                <div className="space-y-2.5">
+                  <h3 className="text-xs font-bold text-slate-700">단원별 숙달도(Mastery) 게이지</h3>
+                  {activeCourse.units.map((u) => {
+                    const isStrong = u.mastery >= 70;
+                    const displayWidth = u.mastery > 0 ? Math.max(6, u.mastery) : 0;
+                    return (
+                      <div
+                        key={u.id}
+                        className="rounded-xl border border-slate-200 bg-white p-3.5"
+                      >
+                        <div className="mb-2 flex items-center justify-between text-xs font-semibold max-md:flex-wrap max-md:gap-2">
+                          <span className="flex flex-wrap items-center gap-1.5">
+                            <MathText
+                              content={u.title}
+                              className="inline font-bold text-slate-900 [&_p]:mb-0 [&_p]:inline"
+                            />
+                            {!isStrong && (
+                              <span className="rounded-md bg-rose-50 px-2 py-0.5 text-[10px] font-bold text-rose-700">
+                                보강 필요
+                              </span>
+                            )}
+                          </span>
+                          <span className="tabular-nums text-slate-600">
+                            {u.mastery}% ({u.correct}/{u.attempts} 정답)
+                          </span>
+                        </div>
+                        <div className="h-2.5 w-full overflow-hidden rounded-full bg-slate-100">
+                          <div
+                            className={`h-full rounded-full transition-all duration-500 ${
+                              isStrong ? 'bg-emerald-600' : 'bg-rose-500'
+                            }`}
+                            style={{ width: `${displayWidth}%` }}
+                          />
+                        </div>
+                      </div>
+                    );
+                  })}
+                </div>
+              </section>
 
+              <section className="space-y-3 rounded-2xl border border-slate-200 bg-white p-6 max-md:p-4">
+                <h3 className="text-sm font-bold text-slate-900">
+                  취약 개념 오답노트 ({activeCourse.wrongNotes.length}건)
+                </h3>
+                {activeCourse.wrongNotes.length === 0 ? (
+                  <p className="text-xs text-slate-400">등록된 오답이 없습니다.</p>
+                ) : (
+                  activeCourse.wrongNotes.map((w) => (
+                    <div
+                      key={w.id}
+                      className="flex items-start justify-between gap-3 rounded-xl border border-rose-200/80 bg-rose-50/40 p-4 text-xs max-md:flex-col"
+                    >
+                      <div className="min-w-0 flex-1 space-y-1">
+                        <p className="font-bold text-slate-900">
+                          [{w.unitTitle}]{' '}
+                          <MathText
+                            content={w.concept}
+                            className="inline [&_p]:mb-0 [&_p]:inline"
+                          />
+                        </p>
+                        <MathText
+                          content={w.question}
+                          className="text-sm text-slate-700 [&_p]:mb-0"
+                        />
+                        <p className="text-[11px] font-semibold text-emerald-700">
+                          출처: {w.sourceRef}
+                        </p>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          updateActiveCourse((prev) => ({
+                            ...prev,
+                            wrongNotes: prev.wrongNotes.filter((item) => item.id !== w.id),
+                          }))
+                        }
+                        className="shrink-0 rounded-lg border border-slate-200 bg-white px-3 py-1.5 font-semibold text-slate-700 hover:bg-slate-50 max-md:w-full"
+                      >
+                        검토 완료
+                      </button>
+                    </div>
+                  ))
+                )}
+              </section>
+            </div>
+          )}
+
+          {/* 11. 계획 변경 검토 (동적 재계획) */}
+          {activeView === 'replan' && (
+            <div className="space-y-4">
+              <section className="space-y-4 rounded-2xl border border-slate-200 bg-white p-6 max-md:p-4">
+                <div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <h2 className="text-base font-bold text-slate-900">
+                      피드백 반영 및 잔여 일정 동적 재조정
+                    </h2>
+                    {activePlan && (
+                      <span className="rounded-md bg-[#EEF5FF] px-2 py-0.5 text-[11px] font-bold text-[#1D4ED8]">
+                        현재 활성 v{activePlan.version}
+                      </span>
+                    )}
+                  </div>
+                  <p className="mt-1 text-xs text-slate-500">
+                    미완료 미션({displayedCourseTasks.filter((t) => !t.completed).length}건)과
+                    숙달도 70% 미만 단원({weakUnits.length}개)을 반영해 전체 과목 잔여 일정을
+                    재설계하며, 완료된 미션 이력은 100% 보존됩니다.
+                  </p>
+                </div>
+
+                <div className="flex flex-wrap gap-2 max-md:flex-col">
+                  <ChunkyButton
+                    type="button"
+                    variant="primary"
+                    size="md"
+                    onClick={() => void handleCalculateIntegratedDraft({ isReplan: true })}
+                    disabled={planActionBusy}
+                  >
+                    {planActionBusy
+                      ? '통합 재계획 계산 중...'
+                      : '다중 과목 동적 재계획 계산 (완료 이력 보존)'}
+                  </ChunkyButton>
+                  <button
+                    type="button"
+                    onClick={handleReplan}
+                    disabled={!!loading}
+                    className="rounded-xl border border-slate-200 bg-white px-4 py-2.5 text-xs font-semibold text-slate-700 hover:bg-slate-50 disabled:opacity-50"
+                  >
+                    AI 재계획 사유·보조 제안 받기
+                  </button>
+                </div>
+              </section>
+
+              {planDraft && activePlan && (
+                <ReplanDiffModal
+                  mode="card"
+                  beforeMissions={activePlan.missions}
+                  afterMissions={planDraft.missions}
+                  baseVersion={planDraft.baseVersion}
+                  nextVersion={activePlan.version + 1}
+                  replanReason={replanSummary || undefined}
+                  courses={courseMetas}
+                  units={unitMetas}
+                  onApprove={() => void handleApproveIntegratedPlan(planDraft)}
+                  onReject={handleRejectIntegratedDraft}
+                  isSubmitting={planActionBusy}
+                />
+              )}
+
+              {planDraft && (
+                <PlanDraftReviewCard
+                  draft={planDraft}
+                  courses={courseMetas}
+                  units={unitMetas}
+                  aiExplanation={replanSummary || undefined}
+                  strategy={plannerStrategy}
+                  onApprove={(draft) => void handleApproveIntegratedPlan(draft)}
+                  onReject={handleRejectIntegratedDraft}
+                  onSelectAlternative={handleApplyShortageAlternative}
+                  onOpenDiff={activePlan ? () => setDiffModalOpen(true) : undefined}
+                  isSubmitting={planActionBusy}
+                  approveLabel="재계획 초안 승인 및 전체 과목 반영"
+                />
+              )}
+
+              {proposedPlan && !planDraft && (
+                <StudyCard className="space-y-3 border-[#BFDBFE] bg-[#EEF5FF]/50 p-4">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <h3 className="text-sm font-bold text-[#1D4ED8]">
+                      단일 과목 참고 AI 재조정 로드맵 제안
+                    </h3>
+                    <ChunkyButton
+                      type="button"
+                      variant="secondary"
+                      size="sm"
+                      onClick={handleApproveReplan}
+                    >
+                      단일 과목 일정 반영 →
+                    </ChunkyButton>
+                  </div>
+                  <MathText
+                    content={replanSummary}
+                    className="text-xs leading-relaxed text-slate-700"
+                  />
+                  <div className="space-y-2">
+                    {proposedPlan.map((task) => (
+                      <div
+                        key={task.id}
+                        className="rounded-xl border border-slate-200 bg-white p-3 text-xs"
+                      >
+                        <span className="mr-2 rounded bg-[#EEF5FF] px-2 py-0.5 font-bold text-[#1D4ED8]">
+                          {task.dateLabel}
+                        </span>
+                        <span className="font-bold text-slate-900">{task.unitTitle}</span> (
+                        {task.intensity} · {task.estimatedMinutes}분)
+                        <MathText
+                          content={task.mission}
+                          className="mt-1 text-slate-600 [&_p]:mb-0"
+                        />
+                      </div>
+                    ))}
+                  </div>
+                </StudyCard>
+              )}
+            </div>
+          )}
+
+          {/* 12. 학습 기록 · 파일럿 */}
+          {activeView === 'history' && (
+            <StudyHistoryView courses={courses} activePlan={activePlan} />
+          )}
+
+          {/* 13. 알림 · 개인정보 */}
+          {activeView === 'settings' && (
+            <NotificationPrivacyView
+              activeCourse={activeCourse}
+              courses={courses}
+              dailyBaseMinutes={dailyBaseMinutes}
+              plannerDays={plannerDays}
+              exams={syncedExams}
+              activePlan={activePlan}
+              userEmail={user?.email ?? null}
+              saveBadgeText={saveBadgeText}
+              onUpdateWebhookUrl={(url) =>
+                updateActiveCourse((prev) => ({ ...prev, webhookUrl: url }))
+              }
+              onSendReminder={handleSendReminder}
+              onOpenAuth={() => setAuthModalOpen(true)}
+              onLogout={handleLogout}
+              onResetCurrentCourse={handleResetCurrentCourse}
+            />
+          )}
+        </main>
+      </div>
+
+      {/* 모바일 하단 핵심 5탭 내비게이션 (z-40 유지) */}
+      <MobileBottomNav
+        activeStep={viewToMobileStep(activeView)}
+        onStepChange={(nextStep) => setActiveView(mobileStepToView(nextStep))}
+      />
+
+      {/* 재계획 비교 모달 (z-50 — MobileBottomNav 위) */}
       {activePlan && planDraft && (
         <ReplanDiffModal
           mode="modal"
@@ -2327,6 +2255,7 @@ export default function StudyLoopPage() {
         />
       )}
 
+      {/* 퀴즈 피드백 바 (z-50 — MobileBottomNav 위) */}
       <QuizFeedbackBar
         status={showQuizFeedbackBar ? (isQuizCorrect ? 'correct' : 'wrong') : null}
         title={
@@ -2343,7 +2272,7 @@ export default function StudyLoopPage() {
             : isQuizCorrect
               ? quizLevel < 3
                 ? `Lv.${quizLevel + 1} 도전 →`
-                : '4단계 결과 점검 →'
+                : '숙달도 점검 →'
               : `Lv.${quizLevel} 다시 풀기`
         }
         onNext={() => {
@@ -2351,7 +2280,7 @@ export default function StudyLoopPage() {
             if (quizLevel < 3) {
               void handleGenerateQuiz((quizLevel + 1) as 2 | 3);
             } else {
-              setStep(4);
+              setActiveView('mastery');
             }
           } else {
             void handleGenerateQuiz(quizLevel);
