@@ -19,7 +19,7 @@ export default function MobileBottomNav({ activeStep, onStepChange }: Props) {
   return (
     <nav
       aria-label="학습 단계"
-      className="fixed inset-x-0 bottom-0 z-40 grid grid-cols-5 border-t border-slate-200 bg-white pb-[env(safe-area-inset-bottom)] md:hidden"
+      className="fixed inset-x-0 bottom-0 z-40 grid grid-cols-5 border-t border-slate-200 bg-white pr-[env(safe-area-inset-right)] pb-[env(safe-area-inset-bottom)] pl-[env(safe-area-inset-left)] shadow-[0_-4px_16px_#0f172a08] md:hidden"
     >
       {steps.map(({ id, label, path }) => (
         <button
@@ -28,11 +28,13 @@ export default function MobileBottomNav({ activeStep, onStepChange }: Props) {
           aria-current={activeStep === id ? 'step' : undefined}
           aria-label={id + '단계 ' + label}
           onClick={() => onStepChange(id)}
-          className="flex h-16 flex-col items-center justify-center gap-1 text-xs font-semibold text-slate-600 aria-[current=step]:bg-indigo-50 aria-[current=step]:text-indigo-700"
+          className="group flex h-16 flex-col items-center justify-center gap-1 text-xs font-medium text-slate-500 focus-visible:outline-offset-[-3px] focus-visible:outline-indigo-500 aria-[current=step]:font-bold aria-[current=step]:text-indigo-700"
         >
-          <svg aria-hidden="true" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
-            <path d={path} />
-          </svg>
+          <span className="rounded-full px-3 py-1 group-aria-[current=step]:bg-indigo-100">
+            <svg aria-hidden="true" width="22" height="22" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="1.8" strokeLinecap="round" strokeLinejoin="round">
+              <path d={path} />
+            </svg>
+          </span>
           {label}
         </button>
       ))}

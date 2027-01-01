@@ -14,19 +14,20 @@ export default function InstallPrompt() {
     const standalone = window.matchMedia('(display-mode: standalone)');
     const ios = /iPhone|iPad|iPod/.test(navigator.userAgent) ||
       (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
-    if (standalone.matches || (navigator as Navigator & { standalone?: boolean }).standalone) return;
+    if (dismissed || standalone.matches || (navigator as Navigator & { standalone?: boolean }).standalone) return;
 
     function onInstallable(event: Event) {
-      if (!window.matchMedia('(width < 48rem)').matches) return;
+      if (standalone.matches || !window.matchMedia('(width < 48rem)').matches) return;
       event.preventDefault();
       setOffer(event as InstallEvent);
     }
 
+    const timer = ios ? window.setTimeout(() => setOffer('ios'), 0) : undefined;
     function hide() {
+      window.clearTimeout(timer);
       setOffer(null);
     }
 
-    const timer = ios ? window.setTimeout(() => setOffer('ios'), 0) : undefined;
     window.addEventListener('beforeinstallprompt', onInstallable);
     window.addEventListener('appinstalled', hide);
     standalone.addEventListener('change', hide);
@@ -36,18 +37,18 @@ export default function InstallPrompt() {
       window.removeEventListener('appinstalled', hide);
       standalone.removeEventListener('change', hide);
     };
-  }, []);
+  }, [dismissed]);
 
   if (!offer || dismissed) return null;
 
   return (
     <aside
       aria-label="StudyLoop 설치"
-      className="fixed inset-x-3 bottom-[calc(4.75rem+env(safe-area-inset-bottom))] z-40 flex items-center gap-2 rounded-2xl bg-slate-900 p-3 text-sm text-white shadow-lg md:hidden"
+      className="flex items-center gap-2 bg-indigo-950 py-2 pr-2 pl-4 text-sm text-white md:hidden"
     >
       <div className="flex-1">
         <strong>홈 화면에 StudyLoop 추가</strong>
-        {offer === 'ios' && <p className="mt-1 text-xs">Safari에서 공유 → 홈 화면에 추가를 선택하세요.</p>}
+        {offer === 'ios' && <p className="mt-0.5 text-xs text-indigo-100">Safari에서 공유 → 홈 화면에 추가를 선택하세요.</p>}
       </div>
       {offer !== 'ios' && (
         <button
@@ -55,7 +56,11 @@ export default function InstallPrompt() {
           className="min-h-11 rounded-xl bg-indigo-600 px-4 font-semibold"
           onClick={async () => {
             setOffer(null);
-            await offer.prompt().catch(() => setOffer(null));
+            try {
+              await offer.prompt();
+            } catch {
+              console.warn('StudyLoop 설치 안내를 열 수 없습니다.');
+            }
           }}
         >
           설치

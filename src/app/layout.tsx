@@ -1,4 +1,5 @@
 import type { Metadata, Viewport } from "next";
+import InstallPrompt from "@/components/InstallPrompt";
 import "./globals.css";
 
 export const metadata: Metadata = {
@@ -16,13 +17,18 @@ export const viewport: Viewport = {
   initialScale: 1,
   maximumScale: 1,
   userScalable: false,
+  interactiveWidget: "resizes-content",
+  viewportFit: "cover",
   themeColor: "#4f46e5",
 };
 
 export default function RootLayout({ children }: LayoutProps<"/">) {
   return (
-    <html lang="ko" className="h-full antialiased">
-      <body className="min-h-full flex flex-col">{children}</body>
+    <html lang="ko" className="h-full antialiased max-md:scroll-pb-[calc(5rem+env(safe-area-inset-bottom))]">
+      <body className="flex min-h-full flex-col bg-white pt-[env(safe-area-inset-top)] pr-[env(safe-area-inset-right)] pl-[env(safe-area-inset-left)]">
+        <InstallPrompt />
+        {children}
+      </body>
     </html>
   );
 }
