@@ -1,0 +1,16 @@
+{
+  "id": "/",
+  "name": "StudyLoop",
+  "short_name": "StudyLoop",
+  "description": "목표 설정부터 복습까지, 과목별 AI 학습 도우미",
+  "lang": "ko",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#f8fafc",
+  "theme_color": "#4f46e5",
+  "icons": [
+    { "src": "/icons/icon-192.png", "sizes": "192x192", "type": "image/png" },
+    { "src": "/icons/icon-512.png", "sizes": "512x512", "type": "image/png" }
+  ]
+}

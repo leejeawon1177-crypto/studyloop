@@ -3,6 +3,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import type { User } from '@supabase/supabase-js';
 import AuthModal from '@/components/AuthModal';
+import MobileBottomNav from '@/components/MobileBottomNav';
 import { supabase } from '@/lib/supabase';
 import {
   createEmptyCourse,
@@ -28,6 +29,11 @@ export default function StudyLoopPage() {
   const [activeCourseId, setActiveCourseId] = useState<string>('');
   const [hydrated, setHydrated] = useState(false);
   const [step, setStep] = useState<1 | 2 | 3 | 4 | 5>(1);
+
+  // 하단 탭과 본문 버튼으로 이동할 때 새 단계의 시작 부분을 보여 줍니다.
+  useEffect(() => {
+    if (window.matchMedia('(width < 48rem)').matches) window.scrollTo(0, 0);
+  }, [step]);
 
   // Supabase 인증 및 저장 상태
   const [user, setUser] = useState<User | null>(null);
@@ -712,16 +718,17 @@ export default function StudyLoopPage() {
       />
 
       {/* 상단 대시보드 헤더 */}
-      <header className="sticky top-0 z-10 border-b border-slate-200 bg-white/95 backdrop-blur">
-        <div className="mx-auto max-w-5xl space-y-2.5 px-4 py-3">
+      <header className="top-0 z-10 border-b border-slate-200 bg-white/95 backdrop-blur md:sticky">
+        <div className="mx-auto max-w-5xl space-y-2.5 px-3 py-3 md:px-4">
           {/* 1줄: 브랜드 + 인증/동기화 컨트롤 */}
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div>
-              <h1 className="text-lg font-bold tracking-tight text-slate-900">
+              <h1 className="text-lg font-bold tracking-tight text-slate-900 max-md:flex max-md:items-center max-md:gap-2 max-[360px]:text-base">
+                <span aria-hidden="true" className="size-8 rounded-[10px] bg-[url(/icons/icon-180.png)] bg-cover max-[360px]:size-6 md:hidden" />
                 StudyLoop{' '}
-                <span className="text-xs font-medium text-indigo-600">Agentic AI Tutor</span>
+                <span className="hidden text-xs font-medium text-indigo-600 md:inline">Agentic AI Tutor</span>
               </h1>
-              <p className="text-xs text-slate-500">
+              <p className="hidden text-xs text-slate-500 md:block">
                 정답 차단 스캐폴딩 · 성과 연동 동적 시험 관리 에이전트
               </p>
             </div>
@@ -732,13 +739,13 @@ export default function StudyLoopPage() {
               </span>
 
               {user ? (
-                <div className="flex items-center gap-1.5">
-                  <span className="max-w-[160px] truncate rounded-full bg-indigo-50 px-2.5 py-1 font-medium text-indigo-700">
+                <div className="flex min-w-0 items-center gap-1.5">
+                  <span className="max-w-[160px] truncate rounded-full bg-indigo-50 px-2.5 py-1 font-medium text-indigo-700 max-md:max-w-28">
                     {user.email}
                   </span>
                   <button
                     onClick={handleLogout}
-                    className="rounded-md border border-slate-200 px-2.5 py-1 font-semibold text-slate-600 hover:bg-slate-100"
+                    className="rounded-md border border-slate-200 px-2.5 py-1 font-semibold text-slate-600 hover:bg-slate-100 max-md:min-h-11"
                   >
                     로그아웃
                   </button>
@@ -746,9 +753,9 @@ export default function StudyLoopPage() {
               ) : (
                 <button
                   onClick={() => setAuthModalOpen(true)}
-                  className="rounded-md bg-indigo-600 px-3 py-1 font-semibold text-white hover:bg-indigo-700"
+                  className="rounded-md bg-indigo-600 px-3 py-1 font-semibold text-white hover:bg-indigo-700 max-md:min-h-11 max-md:rounded-xl"
                 >
-                  로그인 / 클라우드 동기화
+                  로그인<span className="max-md:sr-only"> / 클라우드 동기화</span>
                 </button>
               )}
             </div>
@@ -756,12 +763,12 @@ export default function StudyLoopPage() {
 
           {/* 2줄: 다중 과목 스위처 + 핵심 지표 */}
           <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-100 pt-2">
-            <div className="flex flex-wrap items-center gap-1.5 text-xs">
+            <div className="flex items-center gap-1.5 text-xs max-md:w-full md:flex-wrap">
               <select
                 value={activeCourse.id}
                 onChange={(e) => handleSelectCourse(e.target.value)}
                 aria-label="과목 선택"
-                className="max-w-[220px] rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-semibold text-slate-800"
+                className="min-w-0 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 font-semibold text-slate-800 max-md:h-11 max-md:flex-1 max-md:truncate max-md:text-sm md:max-w-[220px]"
               >
                 {courses.map((c) => (
                   <option key={c.id} value={c.id}>
@@ -771,19 +778,19 @@ export default function StudyLoopPage() {
               </select>
               <button
                 onClick={handleAddCourse}
-                className="rounded-lg border border-indigo-200 bg-indigo-50 px-2.5 py-1.5 font-semibold text-indigo-700 hover:bg-indigo-100"
+                className="rounded-lg border border-indigo-200 bg-indigo-50 px-2.5 py-1.5 font-semibold text-indigo-700 hover:bg-indigo-100 max-md:min-h-11"
               >
                 + 새 과목
               </button>
               <button
                 onClick={handleDeleteCurrentCourse}
-                className="rounded-lg border border-slate-200 px-2 py-1.5 text-slate-500 hover:border-rose-200 hover:bg-rose-50 hover:text-rose-600"
+                className="rounded-lg border border-slate-200 px-2 py-1.5 text-slate-500 hover:border-rose-200 hover:bg-rose-50 hover:text-rose-600 max-md:size-11"
               >
                 삭제
               </button>
             </div>
 
-            <div className="flex flex-wrap items-center gap-1.5 text-xs font-semibold">
+            <div className="flex flex-wrap items-center gap-1.5 text-xs font-semibold max-md:w-full max-md:[&>span]:px-2">
               <span className="rounded-full bg-slate-100 px-2.5 py-1 text-slate-700">
                 D-{daysLeft}
               </span>
@@ -795,7 +802,7 @@ export default function StudyLoopPage() {
               </span>
               <button
                 onClick={handleResetCurrentCourse}
-                className="rounded-md border border-slate-200 px-2 py-1 text-slate-500 hover:bg-slate-100"
+                className="rounded-md border border-slate-200 px-2 py-1 text-slate-500 hover:bg-slate-100 max-md:ml-auto max-md:min-h-9 max-md:border-transparent"
               >
                 과목 초기화
               </button>
@@ -804,7 +811,7 @@ export default function StudyLoopPage() {
         </div>
 
         {/* 5단계 워크플로우 탭 */}
-        <nav className="mx-auto flex max-w-5xl gap-1 overflow-x-auto px-4 pb-2">
+        <nav className="mx-auto hidden max-w-5xl gap-1 overflow-x-auto px-4 pb-2 md:flex">
           {[
             { id: 1, label: '1. 목표 설정' },
             { id: 2, label: '2. 계획 수립' },
@@ -827,7 +834,13 @@ export default function StudyLoopPage() {
         </nav>
       </header>
 
-      <main className="mx-auto max-w-5xl space-y-4 px-4 py-6">
+      <main
+        className="mx-auto max-w-5xl space-y-4 px-4 py-6 wrap-anywhere
+          max-md:px-3 max-md:pt-4 max-md:pb-[calc(5rem+env(safe-area-inset-bottom))]
+          max-md:[&_section]:p-4 max-md:[&_button]:min-h-11 max-md:[&_select]:min-h-11
+          max-md:[&_input:not([type=checkbox])]:min-h-11 max-md:[&_input]:min-w-0
+          max-md:[&_textarea]:text-base"
+      >
         {/* 상태/에러 배너 */}
         {loading && (
           <div className="rounded-lg border border-indigo-200 bg-indigo-50 px-4 py-3 text-sm font-medium text-indigo-800">
@@ -962,7 +975,7 @@ export default function StudyLoopPage() {
             {/* 사용자 검토 단계 */}
             {activeCourse.units.length > 0 && (
               <div className="mt-4 space-y-3 border-t border-slate-200 pt-4">
-                <div className="flex items-center justify-between">
+                <div className="flex items-center justify-between max-md:flex-col max-md:items-stretch max-md:gap-2">
                   <h3 className="text-sm font-bold text-slate-800">
                     [사용자 검토] AI 추출 단원 확인 및 가중치 조정
                   </h3>
@@ -981,7 +994,7 @@ export default function StudyLoopPage() {
                         <p className="text-sm font-bold">{u.title}</p>
                         <button
                           onClick={() => removeUnit(u.id)}
-                          className="text-xs text-rose-500 hover:underline"
+                          className="shrink-0 text-xs text-rose-500 hover:underline max-md:min-w-11"
                         >
                           제외
                         </button>
@@ -1038,7 +1051,7 @@ export default function StudyLoopPage() {
 
             {activeCourse.plan.length > 0 && (
               <div className="space-y-2">
-                <div className="flex items-center justify-between">
+                <div className="flex items-center justify-between max-md:flex-col max-md:items-stretch max-md:gap-2">
                   <span className="text-xs font-semibold text-slate-600">
                     [사용자 검토] 개인 일정에 맞게 강도를 수정한 뒤 승인하세요.
                   </span>
@@ -1110,21 +1123,21 @@ export default function StudyLoopPage() {
                   todayTasks.map((task) => (
                     <label
                       key={task.id}
-                      className="flex cursor-pointer items-center justify-between rounded-lg border border-slate-200 p-3 hover:bg-slate-50"
+                      className="flex cursor-pointer items-center justify-between rounded-lg border border-slate-200 p-3 hover:bg-slate-50 max-md:flex-wrap max-md:gap-2"
                     >
                       <div className="flex items-center gap-3">
                         <input
                           type="checkbox"
                           checked={task.completed}
                           onChange={() => toggleTaskComplete(task.id)}
-                          className="h-4 w-4 accent-indigo-600"
+                          className="size-4 shrink-0 accent-indigo-600 max-md:size-5"
                         />
                         <div className={task.completed ? 'line-through opacity-50' : ''}>
                           <p className="text-sm font-semibold">{task.unitTitle}</p>
                           <p className="text-xs text-slate-600">{task.mission}</p>
                         </div>
                       </div>
-                      <span className="rounded bg-slate-100 px-2 py-0.5 text-xs text-slate-600">
+                      <span className="rounded bg-slate-100 px-2 py-0.5 text-xs text-slate-600 max-md:ml-8">
                         {task.intensity} · {task.estimatedMinutes}분
                       </span>
                     </label>
@@ -1145,7 +1158,7 @@ export default function StudyLoopPage() {
             </section>
 
             {/* 3-2. 정답 제한형 스캐폴딩 튜터 + 3-3. 적응형 퀴즈 */}
-            <div className="grid gap-4 lg:grid-cols-2">
+            <div className="grid grid-cols-1 gap-4 lg:grid-cols-2">
               {/* 스캐폴딩 튜터 */}
               <section className="flex flex-col rounded-xl border border-slate-200 bg-white p-5 shadow-sm">
                 <h2 className="text-base font-bold">② 정답 차단 스캐폴딩 튜터</h2>
@@ -1214,7 +1227,7 @@ export default function StudyLoopPage() {
                   <select
                     value={selectedUnitId}
                     onChange={(e) => setSelectedUnitId(e.target.value)}
-                    className="flex-1 rounded-lg border border-slate-300 px-2 py-1.5 text-xs"
+                    className="min-w-0 flex-1 truncate rounded-lg border border-slate-300 px-2 py-1.5 text-xs max-md:basis-full"
                   >
                     {activeCourse.units.map((u) => (
                       <option key={u.id} value={u.id}>
@@ -1291,7 +1304,7 @@ export default function StudyLoopPage() {
                         <p className="text-[11px] text-emerald-700">
                           ※ AI 해설 출처({currentQuiz.sourceRef})를 원문과 교차 확인하세요.
                         </p>
-                        <div className="flex gap-2 pt-1">
+                        <div className="flex gap-2 pt-1 max-md:flex-col">
                           {selectedOption === currentQuiz.answerIndex && quizLevel < 3 && (
                             <button
                               onClick={() => handleGenerateQuiz((quizLevel + 1) as 2 | 3)}
@@ -1362,7 +1375,7 @@ export default function StudyLoopPage() {
               <h3 className="text-sm font-bold">단원별 숙달도(Mastery) 게이지</h3>
               {activeCourse.units.map((u) => (
                 <div key={u.id} className="rounded-lg border border-slate-200 p-3">
-                  <div className="mb-1 flex items-center justify-between text-xs font-semibold">
+                  <div className="mb-1 flex items-center justify-between text-xs font-semibold max-md:flex-wrap max-md:gap-2">
                     <span>
                       {u.title}{' '}
                       {u.mastery < 70 && (
@@ -1473,6 +1486,7 @@ export default function StudyLoopPage() {
           </section>
         )}
       </main>
+      <MobileBottomNav activeStep={step} onStepChange={setStep} />
     </div>
   );
 }
